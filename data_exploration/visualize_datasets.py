@@ -40,6 +40,8 @@ def visualize_treadmill():
     print("📊 生成 Treadmill 可视化...")
 
     df_subj = pd.read_csv(os.path.join(TREADMILL_DIR, "subject-info.csv"))
+    # BMI 需要计算: Weight(kg) / (Height(m))^2
+    df_subj["BMI"] = df_subj["Weight"] / ((df_subj["Height"] / 100) ** 2)
     df_meas = pd.read_csv(os.path.join(TREADMILL_DIR, "test_measure.csv"))
 
     fig = plt.figure(figsize=(18, 12))
@@ -194,25 +196,33 @@ def visualize_ppg():
             ax2.set_ylabel("Amplitude")
             ax2.set_title(f"{subj}: {sig_key2}")
 
-        # (3) 活动标签时间线
+        # (3) 活动标签时间线 - 自定义解析 # 注释格式
         ax3 = fig.add_subplot(gs[1, 0])
-        df_act = pd.read_csv(act_path, comment="#")
-        activities = df_act.iloc[:, 1].values if df_act.shape[1] >= 2 else df_act.iloc[:, 0].values
-        activity_names = df_act.iloc[:, 0].values if df_act.shape[1] >= 2 else np.arange(len(activities))
-        # 假设 activity CSV 格式为: activity_name, start_sample
-        y_pos = range(len(activities))
-        if df_act.shape[1] >= 2:
-            starts = df_act.iloc[:, 1].values
-            durations = np.diff(starts, append=len(signal))
-            colors = plt.cm.tab20(np.linspace(0, 1, len(activities)))
+        with open(act_path, 'r') as fh:
+            act_lines = [line.strip().lstrip('#').strip() for line in fh if line.strip() and ',' in line]
+        # 第一行是 SUBJECT_ID 信息，跳过
+        data_lines = [l for l in act_lines if not l.startswith('SUBJECT_ID')]
+        if data_lines:
+            act_names = []
+            start_samples = []
+            for dl in data_lines:
+                parts = dl.split(',')
+                act_names.append(parts[0].strip())
+                start_samples.append(int(parts[1].strip()))
+
+            first_ds_obj = get_ds(list(ds_list)[0][0]) if ds_list else None
+            total_len = first_ds_obj.shape[0] if first_ds_obj else start_samples[-1] + 1000
+            starts = np.array(start_samples)
+            durations = np.diff(starts, append=total_len)
+            colors = plt.cm.tab20(np.linspace(0, 1, len(act_names)))
+            y_pos = range(len(act_names))
             ax3.barh(y_pos, durations, left=starts, color=colors, edgecolor="white", height=0.6)
             ax3.set_yticks(y_pos)
-            ax3.set_yticklabels(df_act.iloc[:, 0].values, fontsize=7)
+            ax3.set_yticklabels(act_names, fontsize=7)
             ax3.set_xlabel("Sample index")
             ax3.set_title(f"{subj}: Activity Timeline")
         else:
-            ax3.text(0.5, 0.5, f"Activity CSV columns: {list(df_act.columns)}",
-                     transform=ax3.transAxes, ha="center", va="center")
+            ax3.text(0.5, 0.5, "No activity data", transform=ax3.transAxes, ha="center")
             ax3.set_title(f"{subj}: Activity Labels")
 
         # (4) 各受试者 H5 信号时长对比
