@@ -1,126 +1,56 @@
-# HR2MET：从连续心率推断活动强度的轻量模型
+# HR2MET：从连续心率推断活动强度的神经 ODE 模型
 
-> **一句话描述**：给定 30-60 秒的连续心率 $HR(t)$ 和个体画像（年龄、BMI、性别），输出当前时刻的活动强度 $MET(t)$。
+> **一句话**：给定 30s 连续心率 $HR(t)$ + 个体画像（Age, BMI, Sex），用**个性化神经 ODE** 输出当前 MET。
 >
-> 核心理念：不靠 Speed/VO₂，仅凭一段连续 HR 波形 + 个体特征，快速输出 MET 估计值。
+> 核心理念：不靠 Speed/VO₂，仅凭 HR 波形 + 个体特征 → MET。
 >
-> 项目状态：🚧 施工中 | 创建日期：2026-06-09
+> 项目状态：🚧 Step 3 进行中 | 创建日期：2026-06-09
 
 ---
 
 ## 项目定位
 
 ```
-Stage I-II:  HR ↔ Speed 基础相关性      ✅ 已完成
-Stage III:   Speed → MET → HR 正向分层   ✅ 已完成（简单映射方法）
-HR2MET:      HR(t) + 个体特征 → MET(t)   🟡 本项目（逆问题，轻量模型）
-L_model:     Activity → 动力学 → HR       🟡 正向机理模型（更复杂）
+Apple_HR（Nazaret 2023）:  Activity → 神经 ODE → HR(t)   ✅ 正向，代码在 ode/
+HR2MET（本项目）:         HR(t)  → 神经 ODE → MET(t)  🟡 逆向推断
 ```
 
-HR2MET 位于"简单回归"和"全动力学模型"之间——**比查表聪明，比机理模型轻量**。
-
-### 为什么叫 HR2MET
-
-- **HR**：输入，连续心率波形
-- **2**：映射 / 推断
-- **MET**：输出，代谢当量（活动强度单位）
-- 整体谐音 "Hard to Met" → 从心率艰难推断代谢，但本模型让它变简单
-
 ---
 
-## 问题形式化
+## 核心设计：四种推理场景
 
-### 输入
+模型通过 **CalibrationEncoder + SubjectEmbedding** 双路径支持所有用户类型：
 
-| 输入项 | 类型 | 说明 |
-|--------|------|------|
-| $HR_{t-w:t}$ | 时间序列 | 当前时刻及前 $w$ 秒的心率值（建议 $w = 30$ 或 $60$ 秒） |
-| 个体画像 | 静态标量 | Age（岁）、BMI（kg/m²）、Sex（0/1） |
+| 场景 | 校准数据 | 用户类型 | 模型路径 |
+|------|----------|----------|----------|
+| **A** | ✅ 60s HR+MET | 库内用户 | CalibrationEncoder + SubjectEmbedding |
+| **B** | ❌ 无 | 库内用户 | SubjectEmbedding + static |
+| **C** | ✅ 60s HR+MET | 库外新用户 | CalibrationEncoder + static |
+| **D** | ❌ 无 | 库外新用户 | 仅 static fallback |
 
-### 输出
-
-| 输出项 | 类型 | 范围 | 说明 |
-|--------|------|------|------|
-| $\widehat{MET}(t)$ | 标量 | 1.0 ~ 23.0 | 当前时刻的 MET 估计值 |
-| $uncertainty(t)$ | 标量 | ≥0 | 估计的不确定性（可选但推荐） |
-
-### 金标准标签
-
-Treadmill 数据有 $VO_2$（mL/min），可换算精确 MET：
-
-$$MET_{true} = \frac{VO_2}{3.5 \times Weight}$$
-
----
-
-## 数据来源
-
-本项目使用三个数据源：
-
-| 数据源 | 路径 | 说明 |
-|--------|------|------|
-| **Treadmill** | `extra_data/Treadmill/` | 跑步机测试，含 VO₂ 金标准，992 名受试者 |
-| **PPG_FieldStudy** | `extra_data/PPG_FieldStudy/` | 15 名受试者的现场 PPG 数据，含活动标签 |
-| **PAMAP2** | `extra_data/PAMAP2_Dataset/` | 9 名受试者的 IMU + HR 数据，多活动类型 |
-
-> ⚠️ 数据文件不上传 GitHub，请自行放置到 `extra_data/` 目录。
+校准数据：同一 workout 前 60s 的 HR+MET 配对，用于让模型快速"认识"新用户的生理特征。
 
 ---
 
 ## 模型选型
 
-| 模型 | 优点 | 推荐度 |
-|------|------|--------|
-| **Lasso 回归** | 自动特征选择、可解释、极轻量 | ⭐⭐⭐⭐⭐ |
-| **随机森林 (RF)** | 捕捉非线性、提供 feature importance | ⭐⭐⭐⭐ |
-| **轻量 MLP** | 非线性、表达力强 | ⭐⭐⭐ |
-| **XGBoost** | 精度通常最高 | ⭐⭐⭐ |
+| 模型 | 类型 | 用途 |
+|------|------|------|
+| **二次回归** | 统计 | 下界（Step 2, R²=0.606） |
+| **TCN** | 深度学习 | 时序基线 |
+| **神经 ODE + CalibrationEncoder** | 物理+学习 | **本项目核心** |
 
-### 推荐路径
-
-```
-Lasso → 随机森林 → 最优模型 → 轻量化 → < 100KB 模型文件
-```
+> 📄 完整技术方案见 `HR2MET_项目规划.md`。
 
 ---
 
-## 特征工程
+## 数据
 
-从滑动窗口 $[t-w, t]$ 提取多维特征：
-
-- **瞬时值**：`HR_now`
-- **趋势**：`HR_delta_5s`, `HR_delta_15s`, `HR_delta_30s`
-- **加速度**：`HR_accel`
-- **窗口统计**：`HR_mean_30s`, `HR_std_15s`, `HR_min_30s`, `HR_max_30s`
-- **相位特征**：`HR_is_rising`, `HR_is_falling`, `HR_is_steady`
-- **个体基线**：`HR_baseline`
-- **个体画像**：`Age`, `BMI`, `Sex`
-
----
-
-## 评估体系
-
-| 指标 | 目标 |
-|------|------|
-| RMSE | < 1.5 MET |
-| MAE | < 1.0 MET |
-| R² | > 0.65 |
-| Pearson r | > 0.80 |
-
-分阶段评估（Rest_Pre / Transition_Up / Exercise_Steady / Transition_Down / Rest_Post）
-
----
-
-## 预期成果与局限
-
-### 可以做到的
-- ✅ 从 30s HR 窗口推断 MET，误差 ±1.5 MET 以内
-- ✅ 区分静止/运动（准确率 > 95%）
-- ✅ 区分轻度/中度/剧烈活动（准确率 > 75%）
-
-### 做不到的
-- ❌ 无法区分情绪性 HR 升高和运动性 HR 升高
-- ❌ Transition 阶段误差较大
-- ❌ 不能替代气体代谢分析精度
+| 数据源 | 用途 | 规模 |
+|--------|------|------|
+| **Treadmill** | 训练 + 验证（含 Speed → MET 金标准） | 992 测试段，574K 点 |
+| **PPG_FieldStudy** | 自由生活测试（15 人，含活动标签） | S1-S15 |
+| **PAMAP2** | 多活动类型测试（IMU + HR） | 9+5 人 |
 
 ---
 
@@ -129,9 +59,13 @@ Lasso → 随机森林 → 最优模型 → 轻量化 → < 100KB 模型文件
 ```bash
 git clone https://github.com/Fruit-GG/HR2MET.git
 cd HR2MET
-# 将数据放入 extra_data/ 目录
 pip install -r requirements.txt
-python data_exploration/explore_datasets.py
+
+# Step 2 探索性分析
+python step2_hr_met_analysis.py
+
+# Step 3 模型实现（即将开始）
+# python step3_train_model.py
 ```
 
-详细施工进度见 [`HR2MET_施工进度.md`](HR2MET_施工进度.md)。
+详细施工进度见 [`HR2MET_施工进度.md`](HR2MET_施工进度.md)，技术方案见 [`HR2MET_项目规划.md`](HR2MET_项目规划.md)。

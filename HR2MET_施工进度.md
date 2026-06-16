@@ -1,176 +1,127 @@
 # HR2MET 施工进度
 
-> 项目：从连续心率推断活动强度的轻量模型
+> 项目：神经 ODE 模型从 HR 波形推断 MET
 > 仓库：https://github.com/Fruit-GG/HR2MET.git
-> 最后更新：2026-06-09
+> 最后更新：2026-06-16
 
 ---
 
 ## 总体进度
 
 ```
-████░░░░░░░░░░░░░░░░  20%  整体进度
+███████████░░░░░░░░░  55%  整体进度
 ```
 
 | 阶段 | 状态 | 完成日期 |
 |------|------|----------|
-| Step 0：环境搭建 & 数据统计 | 🟢 进行中 | — |
-| Step 1：数据准备 + 标签构建 | ⚪ 未开始 | — |
-| Step 2：特征工程 + 特征矩阵构建 | ⚪ 未开始 | — |
-| Step 3：基线模型训练 + 消融实验 | ⚪ 未开始 | — |
-| Step 4：非线性模型 + 对比 | ⚪ 未开始 | — |
-| Step 5：全面评估 + 可视化 + 报告 | ⚪ 未开始 | — |
+| Step 0：环境搭建 & 数据探索 | 🟢 已完成 | 2026-06-15 |
+| Step 1：数据准备 + 标签构建 | 🟢 已完成 | 2026-06-15 |
+| Step 2：HR↔MET 相关性 & 分层分析 | 🟢 已完成 | 2026-06-16 |
+| Step 3：模型实现 + 训练流水线 | 🟡 进行中 | — |
+| Step 4：消融实验 + 基准对比 | ⚪ 未开始 | — |
+| Step 5：外部验证（PAMAP2 + PPG） | ⚪ 未开始 | — |
+| Step 6：全面评估 + 可视化 + 报告 | ⚪ 未开始 | — |
 
 ---
 
-## Step 0：环境搭建 & 数据统计
-
-**目标**：建立项目结构，统计三个数据源的形状和特征。
-
-### 子任务
+## Step 0：环境搭建 & 数据探索 ✅
 
 - [x] GitHub 仓库初始化 & .gitignore 配置
 - [x] README.md 项目介绍
-- [ ] 数据形状统计脚本 `data_exploration/explore_datasets.py`
-- [ ] 数据可视化脚本 `data_exploration/visualize_datasets.py`
-- [ ] `requirements.txt` 环境依赖
+- [x] data_loader.py 模块化数据加载
+- [x] explore_datasets.py / visualize_datasets.py
+- [x] Treadmill 数据质量检查
+- [x] PPG_FieldStudy 通道映射修正
+- [x] PAMAP2 结构理解
 
-### 数据源一览
+## Step 1：数据准备 + 标签构建 ✅
 
-| 数据源 | 路径 | 规模 |
-|--------|------|------|
-| Treadmill | `extra_data/Treadmill/` | 992 受试者, ~575K 条记录 |
-| PPG_FieldStudy | `extra_data/PPG_FieldStudy/` | 15 受试者 (S1-S15) |
-| PAMAP2 | `extra_data/PAMAP2_Dataset/` | 9 受试者 (Protocol) + 5 受试者 (Optional) |
+- [x] Speed2MET() 线性插值
+- [x] data_clean() 清洗
+- [x] build_treadmill_dataset() + 三阶段分割
+- [x] load_treadmill_dataset() from pkl
 
----
+## Step 2：HR↔MET 相关性 & 分层分析 ✅
 
-## Step 1：数据准备 + 标签构建
+分析脚本: step2_hr_met_analysis.py | 报告: Step2_分析报告.md
 
-**目标**：加载 Treadmill 数据，计算 MET 标签，完成清洗和划分。
+- [x] 3.1 单测试段三阶段可视化
+- [x] 3.2 分阶段全局相关性 (ramp_up R2=0.52)
+- [x] 3.3 分层斜率 + ANCOVA (BMI/Age/Sex 全部 p0)
+- [x] 3.4 阶段特异性个体差异 (基线HR/个人斜率/恢复速度)
+- [x] 3.5 线性vs二次vs三次 + 95% CI/PI (二次最优 R2=0.606)
+- [x] 3.6 高MET人群画像 + BMIxAge交叉分组
 
-**文件**：`data_exploration/stage1_data_prep.py`
+## Step 3：模型实现 + 训练流水线 🟡
 
-### 子任务
+### 3.1 基础数据处理 ✅
+- [x] 从 treadmill_dataset.pkl 构建 DataFrame (参照 WorkoutDataset 模式)
+- [x] 1Hz 插值 + 按 ID 70/15/15 划分 + z-score 标准化
+- [x] HR2METDataset: chunk_size=30, stride=5 (参照 ode/data.py)
+- [x] hr2met_collate_fn + make_dataloaders
+- [x] 输出 78K train / 18K val / 17K test chunks
 
-- [ ] 加载 Treadmill 数据
-- [ ] 计算 `MET_true`（从 VO₂ + Weight）
-- [ ] 数据清洗（HR/VO₂/MET 异常值处理）
-- [ ] 按 ID 做训练/验证/测试划分（70/15/15）
-- [ ] 保存划分结果（确保可复现）
+### 3.2 校准数据 + 四种场景构造 🔲 设计中
+- [ ] 每个 workout 前 60s 提取为 calibration context (HR+MET)
+- [ ] context 之后的片段作为 target chunks
+- [ ] 四种场景样本生成 (A/B/C/D: 有/无校准 × 内部/外部)
+- [ ] subject_idx 映射 (0~854 有效, -1 外部)
+- [ ] 数据增强: 同 target 配不同 context/idx → 4x 样本量
+- [ ] 更新 collate_fn 支持 context 字段
 
-### 数据清洗规则
+### 3.3 模型实现
+- [ ] CalibrationEncoder (1D-CNN, HR+MET → z_calib)
+- [ ] SubjectEmbedding (nn.Embedding, idx → z_subj)
+- [ ] HR Encoder (TCN/1D-CNN, HR_target → h_HR)
+- [ ] ODE Decoder (MLP: z → HR_min, HR_max, A, B, α, β)
+- [ ] static MLP (Age/BMI/Sex → z_static)
+- [ ] 训练循环 (MSE + Embedding L2 reg)
 
-| 规则 | 条件 | 处理方式 |
-|------|------|----------|
-| HR 异常 | HR < 30 或 HR > 220 | 标记为 NaN |
-| VO₂ 异常 | VO₂ ≤ 0 或 VO₂ > 8000 | 标记为 NaN |
-| MET 异常 | MET < 0.5 或 MET > 30 | 标记为 NaN |
-| 个体缺失 | 无法匹配 subject-info | 删除该 ID_test |
-| 记录过短 | ID_test 总时长 < 90s | 删除该 test |
+### 3.3 PAMAP2 + PPG 数据适配
+- [ ] PAMAP2: .dat -> HR + 活动标签 -> MET
+- [ ] PPG_FieldStudy: .h5 -> HR + 活动标签 -> MET
+- [ ] 统一输入格式
 
----
+### 3.4 训练配置
+| 超参 | 默认值 |
+|------|--------|
+| window | 30s |
+| batch_size | 64 |
+| lr | 1e-3 |
+| embedding_dim | 8 |
+| encoder_channels | 64,128,256 |
+| decoder_hidden | 128,64 |
+| lambda_emb | 0.01 |
 
-## Step 2：特征工程 + 特征矩阵构建
+## Step 4：消融实验 + 基准对比 ⚪
 
-**目标**：实现滑动窗口特征提取，构建完整特征矩阵。
+- [ ] 二次回归基线
+- [ ] MLP 静态基线
+- [ ] TCN 时序基线
+- [ ] Encoder-Decoder + Embedding (完整)
+- [ ] 消融: 去掉Embedding / 去掉Encoder / 仅MLP
 
-**文件**：`data_exploration/stage2_features.py`
+## Step 5：外部验证 ⚪
 
-### 子任务
+- [ ] PAMAP2 zero-shot 评估
+- [ ] PPG_FieldStudy zero-shot 评估
+- [ ] 分活动类型误差
 
-- [ ] 实现 `extract_hr_window_features()` 函数
-- [ ] 对每个 ID_test，在每个时间点构建特征向量
-- [ ] 处理窗口边界（前 30s 无法构建完整窗口）
-- [ ] 输出特征矩阵统计摘要
+## Step 6：全面评估 + 报告 ⚪
 
-### 特征列表
-
-| 类别 | 特征 |
-|------|------|
-| 瞬时值 | `HR_now` |
-| 趋势 | `HR_delta_5s`, `HR_delta_15s`, `HR_delta_30s` |
-| 加速度 | `HR_accel` |
-| 窗口统计 | `HR_mean_30s`, `HR_std_15s`, `HR_min_30s`, `HR_max_30s` |
-| 相位 | `HR_is_rising`, `HR_is_falling`, `HR_is_steady` |
-| 个体基线 | `HR_baseline`, `HR_above_baseline` |
-| 个体画像 | `Age`, `BMI`, `Sex` |
-
----
-
-## Step 3：基线模型训练 + 消融实验
-
-**目标**：训练线性基线模型，进行消融实验证明各特征组的价值。
-
-**文件**：`data_exploration/stage3_baseline_models.py`
-
-### 子任务
-
-- [ ] OLS-静态（仅 HR_now）
-- [ ] OLS-窗口（全特征线性）
-- [ ] Lasso（自动特征选择）
-- [ ] 消融实验 A-F
-
-### 消融实验设计
-
-| 实验 | 特征 | 目的 |
-|------|------|------|
-| A | 仅 HR_now | 证明单一 HR 不够 |
-| B | HR_now + 个体画像 | 个体化的价值 |
-| C | HR_now + 时间特征 | 时间窗口的价值 |
-| D | 全特征 | 完整模型 |
-| E | D - HR_delta | 趋势特征的价值 |
-| F | D - 个体画像 | 个体特征的价值 |
-
----
-
-## Step 4：非线性模型 + 对比
-
-**目标**：训练非线性模型，与基线对比，选择最终模型。
-
-**文件**：`data_exploration/stage4_nonlinear_models.py`
-
-### 子任务
-
-- [ ] 随机森林
-- [ ] （可选）轻量 MLP / XGBoost
-- [ ] 模型对比表
-- [ ] 模型轻量化（目标 < 100KB）
-
----
-
-## Step 5：全面评估 + 可视化 + 报告
-
-**目标**：分阶段/分层评估最终模型，输出完整报告。
-
-**文件**：`data_exploration/stage5_evaluation.py`
-
-### 子任务
-
-- [ ] 分阶段误差评估（Rest_Pre / Transition / Exercise / Rest_Post）
-- [ ] 分层误差评估（Age × Sex × BMI）
-- [ ] 好案例 + 坏案例可视化
-- [ ] 特征重要性分析
+- [ ] 分阶段误差表
 - [ ] Bland-Altman 图
-- [ ] 撰写完整报告
+- [ ] Embedding t-SNE
+- [ ] 好/坏案例轨迹图
+- [ ] 最终报告
 
 ---
 
-## 关键决策点
+## 关键决策
 
-| 决策 | 选项 | 建议 |
+| 决策 | 选择 | 原因 |
 |------|------|------|
-| 窗口长度 w | 15s / 30s / 60s | 先用 30s |
-| 是否按 ID_test 分段建模 | 是 / 否 | 否（通用推断） |
-| 是否区分热身阶段 | 是 / 否 | 训练时保留，评估时标注 |
-
----
-
-## 预期成果
-
-- 模型参数文件（`.pkl` 或 `.json`），< 100KB
-- 特征提取函数 `extract_hr_window_features()`
-- 推理函数 `hr2met_predict()`
-- 误差说明文档
-
-> 📋 详细技术方案见 [README.md](README.md)
+| 模型路线 | Encoder-Decoder + Embedding | 可解释 + 个体化 |
+| 基准 | TCN + 二次回归 | Babakhani 2025 |
+| 窗口 | 30s | CCF tau*=32s |
+| 划分 | 按ID (非按行) | 防数据泄露 |

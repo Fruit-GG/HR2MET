@@ -14,6 +14,8 @@ import os
 import numpy as np
 import pandas as pd
 import h5py
+import pickle
+from pathlib import Path
 from collections import OrderedDict
 
 # ============================================================
@@ -29,128 +31,438 @@ PAMAP2_DIR = os.path.join(EXTRA_DATA, "PAMAP2_Dataset")
 # ============================================================
 # 1. Treadmill 数据集加载
 # ============================================================
-
-def load_treadmill_subjects():
+def check_treadmill_quality():
     """
-    加载受试者画像数据。
+    Treadmill 数据质量检查，打印完整报告。
+    """
+    print("=" * 60)
+    print("  Treadmill 数据质量检查")
+    print("=" * 60)
+
+    subj = pd.read_csv(f"{TREADMILL_DIR}/subject-info.csv")
+    meas = pd.read_csv(f"{TREADMILL_DIR}/test_measure.csv")
+    n_total = len(meas)
+
+    # ---- 1. 缺失率 ----
+    print("\n── 1. 缺失率 ──")
+    for col in ["HR", "Speed", "VO2", "VCO2", "RR", "VE"]:
+        n_miss = meas[col].isna().sum()
+        pct = 100 * n_miss / n_total
+        flag = " ⚠️" if pct > 5 else ""
+        print(f"   {col:6s}: {n_miss:>8,} / {n_total:,} ({pct:.2f}%){flag}")
+
+    # ---- 2. 值域异常 ----
+    print("\n── 2. 值域异常 ──")
+    # HR: 有效范围 30~220 bpm（0 也视为异常）
+    hr_bad_low  = ((meas["HR"] < 30) & meas["HR"].notna()).sum()
+    hr_bad_high = (meas["HR"] > 220).sum()
+    print(f"   HR < 30 bpm : {hr_bad_low:>8,} ({100*hr_bad_low/n_total:.2f}%)")
+    print(f"   HR > 220 bpm: {hr_bad_high:>8,} ({100*hr_bad_high/n_total:.2f}%)")
+
+    # Speed: 不应为负
+    speed_neg = (meas["Speed"] < 0).sum()
+    print(f"   Speed < 0    : {speed_neg:>8,} ({100*speed_neg/n_total:.2f}%)")
+
+    # VO2: 不应 ≤ 0
+    vo2_bad = ((meas["VO2"] <= 0) & meas["VO2"].notna()).sum()
+    print(f"   VO2 <= 0     : {vo2_bad:>8,} ({100*vo2_bad/n_total:.2f}%)")
+
+    # ---- 3. 时序检查（按 ID_test 分组）----
+    print("\n── 3. 时序一致性（按 ID_test）──")
+    n_time_jumps = 0
+    n_backwards = 0
+    durations = []
+    n_points_per_test = []
+
+    for id_test, grp in meas.groupby("ID_test"):
+        t = grp["time"].values
+        n_points_per_test.append(len(t))
+        durations.append(t[-1] - t[0] if len(t) > 1 else 0)
+
+        # 时间倒退
+        if np.any(np.diff(t) < 0):
+            n_backwards += 1
+
+        # 时间跳跃 > 30s（超出正常采样间隔）
+        jumps = np.diff(t)
+        if np.any(jumps > 30):
+            n_time_jumps += 1
+
+    n_tests = len(durations)
+    print(f"   测试段总数       : {n_tests}")
+    print(f"   时间倒退的测试段 : {n_backwards} ({100*n_backwards/max(1,n_tests):.1f}%)")
+    print(f"   有 >30s 跳跃的段 : {n_time_jumps} ({100*n_time_jumps/max(1,n_tests):.1f}%)")
+
+    durations = np.array(durations)
+    n_points = np.array(n_points_per_test)
+    print(f"   时长: min={durations.min():.0f}s, median={np.median(durations):.0f}s, "
+          f"max={durations.max():.0f}s")
+    print(f"   点数: min={n_points.min()}, median={np.median(n_points):.0f}, "
+          f"max={n_points.max()}")
+
+    # ---- 4. 短测试段 ----
+    print("\n── 4. 过短测试段 (< 90s) ──")
+    short_tests = n_tests - np.sum(durations >= 90)
+    print(f"   时长 < 90s 的测试段: {short_tests} / {n_tests} ({100*short_tests/max(1,n_tests):.1f}%)")
+
+    # ---- 5. 受试者画像 ----
+    print("\n── 5. 受试者画像 ──")
+    subj["BMI"] = subj["Weight"] / ((subj["Height"] / 100) ** 2)
+    print(f"   Age  : [{subj['Age'].min():.0f}, {subj['Age'].max():.0f}] 岁, "
+          f"median={subj['Age'].median():.0f}")
+    print(f"   BMI  : [{subj['BMI'].min():.1f}, {subj['BMI'].max():.1f}], "
+          f"median={subj['BMI'].median():.1f}")
+    # BMI 极端值
+    bmi_extreme = ((subj["BMI"] < 15) | (subj["BMI"] > 45)).sum()
+    print(f"   BMI <15 或 >45: {bmi_extreme} 人")
+    sex_dist = subj["Sex"].value_counts().to_dict()
+    print(f"   Sex  : 0(女)={sex_dist.get(0,0)}, 1(男)={sex_dist.get(1,0)}")
+
+    # ---- 6. ID 匹配 ----
+    print("\n── 6. ID 一致性 ──")
+    meas_ids = set(meas["ID"].unique())
+    subj_ids = set(subj["ID"].unique())
+    orphan_in_meas = meas_ids - subj_ids
+    orphan_in_subj = subj_ids - meas_ids
+    print(f"   measures 中无 subject-info 的 ID: {len(orphan_in_meas)}")
+    print(f"   subject-info 中无 measures 的 ID: {len(orphan_in_subj)}")
+    if orphan_in_meas:
+        print(f"     孤立 ID: {sorted(orphan_in_meas)[:10]}...")
+
+    # ---- 7. 汇总建议 ----
+    print("\n── 7. 汇总建议 ──")
+    issues = []
+    if hr_bad_low + hr_bad_high > n_total * 0.05:
+        issues.append("HR 异常值比例较高，建议清洗时过滤 HR<30 或 HR>220")
+    if n_backwards > 0:
+        issues.append(f"{n_backwards} 个测试段时间倒退，建议检查原始数据")
+    if short_tests > 0:
+        issues.append(f"{short_tests} 个测试段<90s，不适合构建 30s 窗口特征")
+    if bmi_extreme > 0:
+        issues.append(f"{bmi_extreme} 人 BMI 极端，可能是录入错误")
+    if orphan_in_meas:
+        issues.append(f"{len(orphan_in_meas)} 个 ID 缺少受试者画像，无法计算 BMI")
+
+    if issues:
+        for i, iss in enumerate(issues, 1):
+            print(f"   {i}. {iss}")
+    else:
+        print("   ✅ 未发现明显质量问题。")
+
+    print("\n" + "=" * 60)
+    print("  检查完成。")
+    print("=" * 60)
+
+
+def data_clean(df):
+    """
+    清洗单次测试的时序 DataFrame。
+    
+    规则:
+      1. 去掉 HR 为空的行
+      2. 去掉 HR 小于30 大于230 的行
+    
+    Parameters
+    ----------
+    df : pd.DataFrame
+        原始测试段数据，至少包含 "HR" 列
     
     Returns
     -------
     pd.DataFrame
-        列: Age, Weight(kg), Height(cm), Humidity(%), Temperature(°C),
-            Sex(0=女,1=男), ID, ID_test
-        行数: 992（每行=一次测试的受试者快照）
+        清洗后的数据
+    
+    Raises
+    ------
+    ValueError
+        如果清洗后数据为空
     """
-    path = os.path.join(TREADMILL_DIR, "subject-info.csv")
-    df = pd.read_csv(path)
-    # 计算 BMI
-    df["BMI"] = df["Weight"] / ((df["Height"] / 100) ** 2)
+    n_before = len(df)
+
+    # 1. 去掉 HR 为空的行
+    df = df.dropna(subset=["HR"])
+    
+    # 2. 去掉 HR 小于30 大于230 的行
+    df = df[(df["HR"] >= 30) & (df["HR"] <= 230)]
+
+    n_after = len(df)
+    if n_after == 0:
+        raise ValueError("清洗后无有效数据")
+    if n_after < n_before:
+        print(f"   [清洗] {n_before} → {n_after} 行 "
+              f"(去除 {n_before - n_after}, {100*(n_before-n_after)/n_before:.1f}%)")
+
     return df
 
-
-def load_treadmill_measures(chunksize=None):
+def Speed2MET(Speed_array):
     """
-    加载跑步机测试的时序测量数据。
+    Speed (km/h) → MET 线性插值。
+    
+    基于跑步机校准表：Speed 范围为 [6.6, 22.5] km/h 对应 MET [6.5, 23.0]。
+    超出范围的值做边界填充（Speed=0 → MET=1.0 静息，高速外推保持边界值）。
     
     Parameters
     ----------
-    chunksize : int or None
-        如果指定，返回迭代器（分块读取），适合内存受限时使用。
-        如果为 None，一次性读入全部数据（~575K 行）。
+    Speed_array : np.ndarray
+        速度数组 (km/h)
     
     Returns
     -------
-    pd.DataFrame or iterator
-        列: time(s), Speed(km/h), HR(bpm), VO2(mL/min), VCO2(mL/min),
-            RR(次/min), VE(L/min), ID_test, ID
+    np.ndarray
+        MET 估计值，与输入同 shape
     """
-    path = os.path.join(TREADMILL_DIR, "test_measure.csv")
-    if chunksize is not None:
-        return pd.read_csv(path, chunksize=chunksize)
-    return pd.read_csv(path)
-
-
-def load_treadmill_merged():
-    """
-    加载 Treadmill 全部数据并合并受试者画像。
+    # 校准表：Speed (km/h) → MET
+    speed_knots = np.array([0.0, 6.6, 7.3, 8.2, 9.1, 9.9, 10.8, 11.3,
+                            12.1, 12.9, 13.8, 14.5, 16.1, 17.7,
+                            19.3, 20.9, 22.5], dtype=np.float64)
+    met_knots   = np.array([1.0, 6.5, 7.8, 8.5, 9.0, 9.3, 10.5, 11.0,
+                            11.8, 12.0, 12.5, 13.0, 14.8, 16.8,
+                            18.5, 19.8, 23.0], dtype=np.float64)
     
-    Returns
-    -------
-    pd.DataFrame
-        测量数据 + 受试者画像（Age, Weight, Height, BMI, Sex），
-        按 ID 左连接。
-    """
-    measures = load_treadmill_measures()
-    subjects = load_treadmill_subjects()
-    # 用 ID 连接（test_measure 的 ID 和 subject-info 的 ID 对应）
-    merged = measures.merge(
-        subjects[["ID", "Age", "Weight", "Height", "BMI", "Sex"]],
-        on="ID", how="left"
-    )
-    # 计算金标准 MET
-    merged["MET_true"] = merged["VO2"] / (3.5 * merged["Weight"])
-    return merged
+    Speed_array = np.asarray(Speed_array, dtype=np.float64)
+    return np.interp(Speed_array, speed_knots, met_knots)
 
-
-def load_treadmill_single_test(id_test):
+def _segment_speed_phases(speeds, warmup_thresh_factor=1.3):
     """
-    加载单次测试的完整数据。
+    根据 Speed 曲线将单次测试划分为三阶段。
+    
+    阶段:
+      warm_up:  开始 → Speed 首次超过基线×倍数
+      ramp_up:  warm_up 结束 → Speed 达到峰值
+      drop_off: Speed 峰值 → 结束
     
     Parameters
     ----------
-    id_test : str
-        测试段 ID，如 "2_1"
+    speeds : np.ndarray
+    warmup_thresh_factor : float
+        Speed 超过 (基线×factor) 认为 warmup 结束。
+        默认 1.3，即 Speed > 5×1.3 = 6.5 km/h 时结束热身。
+    
+    Returns
+    -------
+    tuple[int, int]  (warmup_end_idx, peak_idx)
+    """
+    # 基线 Speed = 前 30s 的中位数（或整体众数）
+    n_baseline = min(30, len(speeds))
+    baseline_speed = float(np.median(speeds[:n_baseline]))
+    
+    # warm_up 结束: 第一个超过 baseline * factor 的点
+    threshold = baseline_speed * warmup_thresh_factor
+    warmup_end = 0
+    for i, s in enumerate(speeds):
+        if s > threshold:
+            warmup_end = i
+            break
+    
+    if warmup_end == 0:
+        warmup_end = n_baseline  # fallback: 用前 30s
+    
+    # 峰值位置
+    peak_idx = int(np.argmax(speeds))
+    
+    return warmup_end, peak_idx
+
+
+def load_treadmill_single_test_v2(id_test):
+    """
+    组合 subject-info 个人信息和 test_measure 时序数据，整理单次完整测试数据。
+    按 Speed 曲线划分为 warm_up / ramp_up / drop_off 三阶段。
     
     Returns
     -------
     dict
         {
-            "subject_info": dict,   # 该受试者的 Age, Weight, Height, BMI, Sex
-            "measures": pd.DataFrame,  # 该测试段的所有时序数据 + MET_true
             "id_test": str,
             "id": int,
+            "subject_info": {"Sex": int, "Age": float, "BMI": float},
+            "measures": {
+                "warm_up":  {"timestamps": array, "MET": array, "HR": array},
+                "ramp_up":  {"timestamps": array, "MET": array, "HR": array},
+                "drop_off": {"timestamps": array, "MET": array, "HR": array},
+            }
         }
     """
-    measures = load_treadmill_measures()
-    subj = load_treadmill_subjects()
+    # ---- 加载原始数据 ----
+    info_path = os.path.join(TREADMILL_DIR, "subject-info.csv")
+    subj_raw = pd.read_csv(info_path)
+    meas_path = os.path.join(TREADMILL_DIR, "test_measure.csv")
+    meas = pd.read_csv(meas_path)
+
+    # 该测试段
+    mask = meas["ID_test"] == id_test
+    df = meas.loc[mask].copy()
+    if df.empty:
+        raise ValueError(f"ID_test '{id_test}' 不存在")
+
+    # 数据清洗
+    df = data_clean(df)
+    df = df.reset_index(drop=True)  # reset index for clean slicing
+
+    id_val = df["ID"].iloc[0]
+    subj_row = subj_raw[subj_raw["ID"] == id_val].iloc[0]
+
+    # Speed → MET 线性插值
+    speeds = df["Speed"].values.astype(np.float64)
+    met_all = Speed2MET(speeds)
+    hr_all = df["HR"].values.astype(np.float64)
+    t_all = df["time"].values.astype(np.float64)
+
+    # 三阶段划分
+    warmup_end, peak_idx = _segment_speed_phases(speeds)
     
-    df_test = measures[measures["ID_test"] == id_test].copy()
-    if df_test.empty:
-        raise ValueError(f"ID_test '{id_test}' 不存在于 test_measure.csv")
-    
-    id_val = df_test["ID"].iloc[0]
-    subj_row = subj[subj["ID"] == id_val].iloc[0]
-    
-    df_test["MET_true"] = df_test["VO2"] / (3.5 * subj_row["Weight"])
-    
+    # 边界保护
+    if warmup_end >= peak_idx:
+        warmup_end = max(30, len(df) // 10)
+    if peak_idx <= warmup_end:
+        peak_idx = len(df) - 1
+
+    def _phase(i0, i1):
+        return {
+            "timestamps": t_all[i0:i1],
+            "MET": met_all[i0:i1],
+            "HR": hr_all[i0:i1],
+        }
+
     return {
         "id_test": id_test,
         "id": int(id_val),
         "subject_info": {
-            "Age": float(subj_row["Age"]),
-            "Weight_kg": float(subj_row["Weight"]),
-            "Height_cm": float(subj_row["Height"]),
-            "BMI": float(subj_row["BMI"]),
             "Sex": int(subj_row["Sex"]),
+            "Age": float(subj_row["Age"]),
+            "BMI": float(subj_row["Weight"] / ((subj_row["Height"] / 100) ** 2)),
         },
-        "measures": df_test,
+        "measures": {
+            "warm_up":  _phase(0, warmup_end),
+            "ramp_up":  _phase(warmup_end, peak_idx),
+            "drop_off": _phase(peak_idx, len(df)),
+        },
     }
+
+def build_treadmill_dataset(save_path="treadmill_dataset.pkl"):
+    """
+    遍历所有 ID_test，构建 list-of-dicts，保存为 pkl。
+    一次性加载 CSV，避免重复 I/O。
+    """
+    # 一次性加载
+    subj_raw = pd.read_csv(os.path.join(TREADMILL_DIR, "subject-info.csv"))
+    meas = pd.read_csv(os.path.join(TREADMILL_DIR, "test_measure.csv"))
+    
+    all_id_tests = meas["ID_test"].unique()
+    n_total = len(all_id_tests)
+    dataset = []
+    
+    for i, id_test in enumerate(all_id_tests):
+        try:
+            df = meas[meas["ID_test"] == id_test].copy()
+            if df.empty:
+                continue
+            # 清洗
+            df = data_clean(df)
+            df = df.reset_index(drop=True)
+            
+            id_val = df["ID"].iloc[0]
+            subj_row = subj_raw[subj_raw["ID"] == id_val]
+            if subj_row.empty:
+                continue
+            subj_row = subj_row.iloc[0]
+            
+            # Speed → MET
+            speeds = df["Speed"].values.astype(np.float64)
+            met_all = Speed2MET(speeds)
+            hr_all = df["HR"].values.astype(np.float64)
+            t_all = df["time"].values.astype(np.float64)
+            
+            # 三阶段
+            w_end, peak = _segment_speed_phases(speeds)
+            if w_end >= peak:
+                w_end = max(30, len(df) // 10)
+            if peak <= w_end:
+                peak = len(df) - 1
+            
+            def _ph(i0, i1):
+                return {
+                    "timestamps": t_all[i0:i1],
+                    "MET": met_all[i0:i1],
+                    "HR": hr_all[i0:i1],
+                }
+            
+            dataset.append({
+                "id_test": id_test,
+                "id": int(id_val),
+                "subject_info": {
+                    "Sex": int(subj_row["Sex"]),
+                    "Age": float(subj_row["Age"]),
+                    "BMI": float(subj_row["Weight"] / ((subj_row["Height"] / 100) ** 2)),
+                },
+                "measures": {
+                    "warm_up":  _ph(0, w_end),
+                    "ramp_up":  _ph(w_end, peak),
+                    "drop_off": _ph(peak, len(df)),
+                },
+            })
+        except Exception as e:
+            print(f"跳过 {id_test}: {e}")
+        
+        if (i + 1) % 100 == 0:
+            print(f"  已处理 {i+1}/{n_total}...")
+    
+    with open(save_path, "wb") as f:
+        pickle.dump(dataset, f, protocol=pickle.HIGHEST_PROTOCOL)
+    
+    print(f"✅ 保存完成: {save_path}")
+    print(f"   测试段数: {len(dataset)}")
+    print(f"   文件大小: {Path(save_path).stat().st_size / 1024 / 1024:.1f} MB")
+    return dataset
+
+# 加载预构建的 Treadmill 数据集
+def load_treadmill_dataset(pkl_path="treadmill_dataset.pkl"):
+    with open(pkl_path, "rb") as f:
+        return pickle.load(f)
 
 
 # ============================================================
 # 2. PPG_FieldStudy 数据集加载
+# 注意S6的数据只有前面1.5h有效
 # ============================================================
 
-# RespiBAN 设备通道说明（基于 H5 metadata）
+
+# RespiBAN 设备通道说明（基于 README §III.1: ECG + Respiration + 3-axis ACC @ 700 Hz）
+# channel_6~8 为 dummy 数据，应丢弃
 _RESPBAN_CHANNEL_INFO = {
-    "raw/channel_1": {"label": "CH1", "sensor": "ECG",     "desc": "心电信号"},
-    "raw/channel_2": {"label": "CH2", "sensor": "CUSTOM",  "desc": "PPG 绿光 / 血容量脉冲"},
-    "raw/channel_3": {"label": "CH3", "sensor": "CUSTOM",  "desc": "加速度 X 轴"},
-    "raw/channel_4": {"label": "CH4", "sensor": "CUSTOM",  "desc": "加速度 Y 轴"},
-    "raw/channel_5": {"label": "CH5", "sensor": "CUSTOM",  "desc": "加速度 Z 轴"},
-    "raw/channel_6": {"label": "CH6", "sensor": "CUSTOM",  "desc": "皮肤电导 (EDA)"},
-    "raw/channel_7": {"label": "CH7", "sensor": "CUSTOM",  "desc": "温度"},
-    "raw/channel_8": {"label": "CH8", "sensor": "CUSTOM",  "desc": "备用通道"},
+    "raw/channel_1": {"label": "CH1", "sensor": "ECG",  "desc": "心电信号 (ECG)"},
+    "raw/channel_2": {"label": "CH2", "sensor": "RESP", "desc": "呼吸 (Respiration)"},
+    "raw/channel_3": {"label": "CH3", "sensor": "ACC",  "desc": "加速度 X 轴"},
+    "raw/channel_4": {"label": "CH4", "sensor": "ACC",  "desc": "加速度 Y 轴"},
+    "raw/channel_5": {"label": "CH5", "sensor": "ACC",  "desc": "加速度 Z 轴"},
+    "raw/channel_6": {"label": "CH6", "sensor": "DUMMY", "desc": "[DUMMY] 丢弃"},
+    "raw/channel_7": {"label": "CH7", "sensor": "DUMMY", "desc": "[DUMMY] 丢弃"},
+    "raw/channel_8": {"label": "CH8", "sensor": "DUMMY", "desc": "[DUMMY] 丢弃"},
+}
+
+# PPG_FieldStudy 活动标签映射（README §II, §III.3）
+PPG_ACTIVITY_LABELS = {
+    0: "transient",
+    1: "sitting",
+    2: "stairs",
+    3: "table soccer",
+    4: "cycling",
+    5: "driving",
+    6: "lunch break",
+    7: "walking",
+    8: "working",
+}
+
+# PPG_FieldStudy 活动 → MET 映射（基于 2024 Adult Compendium）
+PPG_ACTIVITY_MET = {
+    0: None,     # transient — 过渡期，不赋值
+    1: 1.0,      # sitting (09030)
+    2: 7.5,      # stairs (17138)
+    3: 4.0,      # table soccer → table tennis (15660)
+    4: 6.8,      # cycling ~19 km/h (01020)
+    5: 2.0,      # driving (16010)
+    6: 1.5,      # lunch break → eating, sitting (13030)
+    7: 3.8,      # walking ~3 mph (20037)
+    8: 1.3,      # working → computer work (11582)
 }
 
 
@@ -240,8 +552,13 @@ def load_ppg_activity_labels(subject_id):
     pd.DataFrame
         列:
           - activity: str, 活动名称 (BASELINE, WALKING, CYCLING, ...)
-          - start_sample: int, 该活动开始的采样点序号
+          - start_sec: float, 该活动开始的时刻（秒，相对于 RespiBAN 记录起点）
         行按时间顺序排列。
+        
+    Notes
+    -----
+    README §I.3: "time is given in seconds" — 原始 CSV 中的数值是秒，
+    不是采样点序号。
     """
     path = os.path.join(PPG_DIR, subject_id, f"{subject_id}_activity.csv")
     if not os.path.exists(path):
@@ -259,7 +576,7 @@ def load_ppg_activity_labels(subject_id):
             activity, start_str = line.split(",", 1)
             records.append({
                 "activity": activity.strip(),
-                "start_sample": int(start_str.strip()),
+                "start_sec": float(start_str.strip()),
             })
     
     return pd.DataFrame(records)
@@ -275,23 +592,22 @@ def load_ppg_h5_signals(subject_id, channels=None):
         受试者 ID，如 'S1'
     channels : list[str] or None
         要加载的通道列表，如 ['raw/channel_1', 'raw/channel_2']。
-        如果为 None，加载所有 raw 通道（channel_1 ~ channel_8）。
+        如果为 None，默认加载有效通道 channel_1 ~ channel_5（跳过 dummy 6~8）。
     
     Returns
     -------
     dict
         {
             "raw": {
-                "channel_1": np.ndarray (N,),  # ECG
-                "channel_2": np.ndarray (N,),  # PPG
-                "channel_3": np.ndarray (N,),  # ACC_X
+                "channel_1": np.ndarray (N,),  # ECG @ 700 Hz
+                "channel_2": np.ndarray (N,),  # Respiration @ 700 Hz
+                "channel_3": np.ndarray (N,),  # ACC_X @ 700 Hz
                 ...
-                "channel_8": np.ndarray (N,),
             },
-            "nSeq": np.ndarray (N,),          # 采样序号
-            "sampling_rate_hz": float,          # 估计的采样率（基于 nSeq）
+            "nSeq": np.ndarray (N,),          # 数据包序号
+            "sampling_rate_hz": float,          # 700 Hz (RespiBAN)
             "total_samples": int,
-            "channel_info": dict,              # 来自 H5 属性的通道说明
+            "channel_info": dict,              # 通道说明
         }
     """
     path = os.path.join(PPG_DIR, subject_id, f"{subject_id}_RespiBAN.h5")
@@ -311,9 +627,9 @@ def load_ppg_h5_signals(subject_id, channels=None):
         if mac_group is None:
             raise ValueError("H5 文件中未找到设备 MAC 地址 Group")
         
-        # 确定要加载的通道
+        # 确定要加载的通道（默认只加载有效通道 1~5，跳过 dummy 6~8）
         if channels is None:
-            channels = [f"raw/channel_{i}" for i in range(1, 9)]
+            channels = [f"raw/channel_{i}" for i in range(1, 6)]
         
         for ch_path in channels:
             if ch_path in mac_group:
@@ -327,13 +643,12 @@ def load_ppg_h5_signals(subject_id, channels=None):
                 info.update(_RESPBAN_CHANNEL_INFO.get(ch_path, {}))
                 result["channel_info"][ch_name] = info
         
-        # nSeq（采样序号）- 这是数据包计数器，非逐样本索引
-        # RespiBAN 以 ~1000Hz 采样，nSeq 以 ~10Hz 更新（每包约 100 样本）
+        # nSeq（数据包序号，非逐样本索引）
         if "raw/nSeq" in mac_group:
             result["nSeq"] = mac_group["raw/nSeq"][:].flatten()
         
-        # RespiBAN 默认采样率 1000 Hz
-        result["sampling_rate_hz"] = 1000.0
+        # RespiBAN 采样率 700 Hz（README §III.1）
+        result["sampling_rate_hz"] = 700.0
         
         # 总采样点数（取第一个通道的长度）
         if result["raw"]:
@@ -542,22 +857,6 @@ def load_pamap2_subject(subject_id, directory="Protocol"):
 # ============================================================
 # 辅助：打印数据概览
 # ============================================================
-
-def print_treadmill_info():
-    """打印 Treadmill 数据集概览。"""
-    subj = load_treadmill_subjects()
-    meas = load_treadmill_measures()
-    print("=" * 60)
-    print("  Treadmill 数据集")
-    print("=" * 60)
-    print(f"  受试者: {subj['ID'].nunique()} 人, 测试段: {subj['ID_test'].nunique()} 段")
-    print(f"  测量记录: {len(meas):,} 行")
-    print(f"  特征: {list(meas.columns)}")
-    print(f"  受试者特征: {list(subj.columns)}")
-    print(f"  Age: [{subj['Age'].min():.0f}, {subj['Age'].max():.0f}] 岁")
-    print(f"  BMI:  [{subj['BMI'].min():.1f}, {subj['BMI'].max():.1f}]")
-
-
 def print_ppg_info(subject_id="S1"):
     """打印 PPG_FieldStudy 单个受试者概览。"""
     data = load_ppg_subject(subject_id)
@@ -583,31 +882,35 @@ def print_pamap2_info(subject_id=101, directory="Protocol"):
 # 快速测试
 # ============================================================
 if __name__ == "__main__":
-    print("=" * 60)
-    print("  HR2MET Data Loader — 快速自检")
-    print("=" * 60)
+    # 1. 确保输出目录存在
+    output_dir = os.path.join(_BASE_DIR, "data_exploration", "clean_data")
+    os.makedirs(output_dir, exist_ok=True)
+
+    # 2. 如果 pkl 文件不存在，构建并保存
+    pkl_save_path = os.path.join(output_dir, "treadmill_dataset.pkl")
+    if not os.path.exists(pkl_save_path):
+        print("首次构建 treadmill_dataset.pkl ...")
+        build_treadmill_dataset(pkl_save_path)
+
+    # 3. 加载并检查
+    # dataset = load_treadmill_dataset(pkl_save_path)
+    # print(dataset[0]["id_test"])                    # '2_1'
+    # print(dataset[0]["subject_info"])               # {'Sex': 0, 'Age': 33.8, 'BMI': 23.2}
+    # print(dataset[0]["measures"]["HR"][:10])        # HR 前 10 个值
+    # print(dataset[0]["measures"]["MET"][:10])  
     
-    # Treadmill
-    print("\n>>> load_treadmill_subjects()")
-    df = load_treadmill_subjects()
-    print(f"   shape={df.shape}, columns={list(df.columns)}")
-    
-    print("\n>>> load_treadmill_single_test('2_1')")
-    d = load_treadmill_single_test("2_1")
-    print(f"   subject_info={d['subject_info']}")
-    print(f"   measures shape={d['measures'].shape}")
-    print(f"   MET_true range=[{d['measures']['MET_true'].min():.2f}, {d['measures']['MET_true'].max():.2f}]")
     
     # PPG
-    print("\n>>> load_ppg_subject('S1')")
-    ppg = load_ppg_subject("S1")
-    print(ppg["summary"])
+    # print("\n>>> load_ppg_subject('S1')")
+    # ppg = load_ppg_subject("S1")
+    # print(ppg["summary"])
     
-    # PAMAP2
-    print("\n>>> load_pamap2_subject(101)")
-    pamap2 = load_pamap2_subject(101)
-    print(f"   shape={pamap2['data'].shape}")
-    print(f"   HR summary={pamap2['hr_summary']}")
-    print(f"   Activities: {len(pamap2['activity_summary'])} types")
+    # # PAMAP2
+    # print("\n>>> load_pamap2_subject(101)")
+    # pamap2 = load_pamap2_subject(101)
+    # print(f"   shape={pamap2['data'].shape}")
+    # print(f"   HR summary={pamap2['hr_summary']}")
+    # print(f"   Activities: {len(pamap2['activity_summary'])} types")
     
-    print("\n✅ 所有加载函数自检通过。")
+    # print("\n✅ 所有加载函数自检通过。")
+    pass

@@ -1,9 +1,8 @@
-# HR2MET：从连续心率推断活动强度的轻量模型
+# HR2MET：从连续心率推断活动强度的神经 ODE 模型
 
-> 项目名称：**HR2MET**  
-> 核心理念：不靠 Speed/VO2，仅凭一段连续 HR 波形 + 个体特征，快速输出 MET 估计值  
-> 创建日期：2026-06-09  
-> 状态：规划阶段
+> 核心理念：不靠 Speed/VO₂，仅凭 HR 波形 + 个体特征 → 神经 ODE → MET
+> 模型：个性化神经 ODE（改编自 Nazaret et al., NPJ Digital Medicine, 2023）
+> 创建日期：2026-06-09 | 修订：2026-06-16
 
 ---
 
@@ -11,25 +10,16 @@
 
 ### 0.1 一句话描述
 
-**给定 30-60 秒的连续心率 $HR(t)$ 和个体画像（年龄、BMI、性别），输出当前时刻的活动强度 $MET(t)$。**
+**给定 30s 连续心率 $HR(t)$ + 个体画像（Age, BMI, Sex），用个性化神经 ODE 输出当前 MET。**
 
-### 0.2 与现有工作的关系
+### 0.2 与现有工作关系
 
 ```
-Stage I-II:  HR ↔ Speed 基础相关性      ✅ 已完成
-Stage III:   Speed → MET → HR 正向分层   ✅ 已完成（简单映射方法）
-HR2MET:      HR(t) + 个体特征 → MET(t)   🟡 本项目（逆问题，轻量模型）
-L_model:     Activity → 动力学 → HR       🟡 正向机理模型（更复杂）
+Apple_HR（Nazaret 2023）:  Activity → 神经 ODE → HR(t)    ✅ 正向，代码在 ode/
+HR2MET（本项目）:          HR(t)    → 神经 ODE → MET(t)  🟡 逆向推断
 ```
 
-HR2MET 位于"简单回归"和"全动力学模型"之间——**比查表聪明，比机理模型轻量**。
-
-### 0.3 为什么叫 HR2MET
-
-- **HR**：输入，连续心率波形
-- **2**：映射 / 推断
-- **MET**：输出，代谢当量（活动强度单位）
-- 整体谐音 "Hard to Met" → 从心率艰难推断代谢，但本模型让它变简单
+HR2MET 是 Nazaret 模型的**逆问题**改编：原模型从活动强度预测心率，我们从心率反推活动强度。
 
 ---
 
@@ -37,335 +27,247 @@ HR2MET 位于"简单回归"和"全动力学模型"之间——**比查表聪明�
 
 ### 1.1 输入
 
-| 输入项 | 类型 | 说明 |
-|--------|------|------|
-| $HR_{t-w:t}$ | 时间序列 | 当前时刻及前 $w$ 秒的心率值（建议 $w = 30$ 或 $60$ 秒） |
-| 个体画像 | 静态标量 | Age（岁）、BMI（kg/m²）、Sex（0/1） |
+| 输入项 | 类型 | 维度 | 说明 |
+|--------|------|------|------|
+| $HR_{t-w:t}$ | 时间序列 | $w \times 1$ | 预测窗口内心率值（w=30s, 1Hz） |
+| 校准数据（可选） | 时间序列 | $C \times 2$ | 同一 workout 前 C 秒的 HR+MET 配对（C=60s） |
+| 个体画像 | 静态向量 | 3 | Age（岁）、BMI（kg/m²）、Sex（0/1） |
+| subject_idx（可选） | int | 1 | 库内用户编号，-1 表示库外新用户 |
+
+### 1.2 四种推理场景
+
+| 场景 | 校准数据 | subject_idx | 模型行为 |
+|------|----------|-------------|----------|
+| **A: 内部用户，有校准** | ✅ 60s HR+MET | 有效 | CalibrationEncoder + SubjectEmbedding |
+| **B: 内部用户，无校准** | ❌ (全零) | 有效 | SubjectEmbedding + static |
+| **C: 外部用户，有校准** | ✅ 60s HR+MET | -1 | CalibrationEncoder + static |
+| **D: 外部用户，无校准** | ❌ (全零) | -1 | 仅 static（纯特征 fallback） |
 
 ### 1.2 输出
 
-| 输出项 | 类型 | 范围 | 说明 |
-|--------|------|------|------|
-| $\widehat{MET}(t)$ | 标量 | 1.0 ~ 23.0 | 当前时刻的 MET 估计值 |
-| $uncertainty(t)$ | 标量 | ≥0 | 估计的不确定性（可选但推荐） |
+| 输出项 | 类型 | 范围 |
+|--------|------|------|
+| $\widehat{MET}(t)$ | 标量 | 1.0 ~ 23.0 |
 
-### 1.3 金标准标签
+### 1.3 金标准
 
-Treadmill 数据有 $VO_2$（mL/min），可换算精确 MET：
-
-$$MET_{true} = \frac{VO_2}{3.5 \times Weight}$$
-
-这是本项目的黄金标签，用于训练和评估。
+Treadmill 数据：**Speed → MET 线性插值**（`Speed2MET()` 校准表）。
 
 ---
 
-## 2. 数据准备
+## 2. 数据
 
 ### 2.1 数据来源
 
-**唯一数据源**：`数据相关的实验/data/extra_data/Treadmill/`
+| 数据源 | 用途 | 规模 | 关键信号 |
+|--------|------|------|----------|
+| Treadmill | 训练 + 验证 | 992 测试段，574K 点 | Speed → MET（金标准）, HR, VO₂ |
+| PPG_FieldStudy | 自由生活测试 | 15 人，S1-S15 | PPG HR（700Hz）, 活动标签 → MET |
+| PAMAP2 | 多活动类型测试 | 9+5 人 | IMU（100Hz）, HR（~9Hz）, 活动标签 → MET |
 
-| 文件 | 行数 | 关键字段 |
-|------|------|----------|
-| `subject-info.csv` | 992 | ID, Age, Sex, Weight, Height, BMI |
-| `test_measure.csv` | 575,087 | ID, ID_test, time, Speed, HR, VO2, VCO2 |
+### 2.2 训练/验证/测试划分
 
-### 2.2 标签构建
-
-```matlab
-% 对每条记录计算真实 MET
-Weight_kg = T_subjects.Weight(loc);        % 从 subject-info 匹配
-MET_true = T_measures.VO2 ./ (3.5 .* Weight_kg);
-```
-
-### 2.3 数据清洗规则
-
-| 规则 | 条件 | 处理方式 |
-|------|------|----------|
-| HR 异常 | HR < 30 或 HR > 220 | 标记为 NaN，该时刻不参与训练 |
-| VO2 异常 | VO2 ≤ 0 或 VO2 > 8000 | 标记为 NaN |
-| MET 异常 | MET < 0.5 或 MET > 30 | 标记为 NaN |
-| 个体缺失 | 无法匹配 subject-info | 删除该 ID_test |
-| 记录过短 | ID_test 总时长 < 90s | 删除该 test（无法构建时间窗口） |
-
-### 2.4 训练/验证/测试划分
-
-**关键原则**：按**受试者（ID）**划分，不能按时间点随机划分（同一人的数据点高度相关，会泄露信息）。
+按**受试者（ID）**划分，防止数据泄露：
 
 ```
-总受试者 (992人)
-  ├── 训练集: 70% (694人) → 用于模型拟合
-  ├── 验证集: 15% (149人) → 用于特征选择 / 超参调优
-  └── 测试集: 15% (149人) → 最终评估，只用一次
-```
-
-分层策略：确保各集合的 Age、Sex、BMI 分布大致一致。
-
----
-
-## 3. 特征工程
-
-### 3.1 时间窗口特征（核心创新点）
-
-不只用 $HR(t)$ 一个值，而是从一个滑动窗口 $[t-w, t]$ 中提取多维特征：
-
-| 特征类别 | 特征名 | 计算方式 | 生理含义 |
-|----------|--------|----------|----------|
-| **瞬时值** | `HR_now` | $HR(t)$ | 当前心率水平 |
-| **趋势** | `HR_delta_5s` | $HR(t) - HR(t-5)$ | 短期 HR 变化方向 |
-| **趋势** | `HR_delta_15s` | $HR(t) - HR(t-15)$ | 中期 HR 变化方向 |
-| **趋势** | `HR_delta_30s` | $HR(t) - HR(t-30)$ | 长期 HR 变化方向 |
-| **加速度** | `HR_accel` | $HR(t) - 2\cdot HR(t-5) + HR(t-10)$ | HR 变化的加速度（区分加速上升 vs 减速上升） |
-| **窗口统计** | `HR_mean_30s` | 过去 30s 平均 HR | 平滑后的心率水平 |
-| **窗口统计** | `HR_std_15s` | 过去 15s HR 标准差 | HR 波动性 |
-| **窗口统计** | `HR_min_30s` | 过去 30s 最低 HR | 近期基线 |
-| **窗口统计** | `HR_max_30s` | 过去 30s 最高 HR | 近期峰值 |
-| **相位特征** | `HR_is_rising` | `HR_delta_5s > 1` | 是否处于上升阶段 |
-| **相位特征** | `HR_is_falling` | `HR_delta_5s < -1` | 是否处于下降阶段 |
-| **相位特征** | `HR_is_steady` | $\|HR\_delta\_5s\| \le 1$ | 是否处于稳态 |
-| **个体基线** | `HR_baseline` | 该 ID_test 前 30s 的 HR 中位数 | 个人静息参考 |
-| **相对水平** | `HR_above_baseline` | `HR_now - HR_baseline` | 相对基线的偏离 |
-| **个体画像** | `Age` | 受试者年龄 | 年龄对 HR 上限的影响 |
-| **个体画像** | `BMI` | 受试者 BMI | 肥胖对 HR 响应的影响 |
-| **个体画像** | `Sex` | 0/1 | 性别差异 |
-
-### 3.2 特征选择策略
-
-建议两步走：
-
-**第一步：全特征训练 + 重要性排序**
-- 用随机森林或 XGBoost 的 feature importance
-- 或用 Lasso 回归的系数稀疏化
-
-**第二步：精简到 5-8 个特征**
-- 保持轻量（这就是"Lite"的含义）
-- 典型预期：`HR_now`、`HR_delta_15s`、`HR_baseline`、`HR_above_baseline`、`Age`、`BMI` 可能是最重要的
-
----
-
-## 4. 模型选型
-
-### 4.1 基线模型（必须有）
-
-| 模型 | 公式 | 参数数 | 用途 |
-|------|------|--------|------|
-| **OLS-静态** | $MET = \beta_0 + \beta_1 HR + \beta_2 Age + \beta_3 BMI + \beta_4 Sex$ | 5 | 下界：证明时间特征的必要性 |
-| **OLS-窗口** | $MET = \beta_0 + \boldsymbol{\beta} \cdot \mathbf{X}_{window}$ | ~15 | 线性基准 |
-| **分段查表** | 按 Age×Sex×BMI 查 Stage III 的 `Slope_HR_per_MET` 表 | 0 | Stage III 的直接逆用 |
-
-### 4.2 候选模型
-
-| 模型 | 优点 | 缺点 | 推荐度 |
-|------|------|------|--------|
-| **Lasso 回归** | 自动特征选择、可解释、极轻量 | 只能线性 | ⭐⭐⭐⭐⭐ |
-| **随机森林 (RF)** | 捕捉非线性、提供 feature importance | 模型较大、不够"Lite" | ⭐⭐⭐⭐ |
-| **轻量 MLP** (2-3 层, 每层 16-32 神经元) | 非线性、表达力强 | 需要调参、可解释性差 | ⭐⭐⭐ |
-| **XGBoost** | 精度通常最高 | 需要更多调参 | ⭐⭐⭐ |
-| **KNN 加权** | 可解释、可输出相似案例 | 推理慢、存储大 | ⭐⭐ |
-
-### 4.3 推荐路径
-
-```
-第一步: Lasso 回归（快速验证特征是否有用）
-   ↓
-第二步: 随机森林（验证非线性增益有多大）
-   ↓
-第三步: 选最优模型 → 轻量化（剪枝 / 减少树数 / 蒸馏）
-   ↓
-最终交付: 一个 < 100KB 的模型文件 + 特征提取代码
+992 人
+├── 训练集: 70% (694 人)
+├── 验证集: 15% (149 人)
+└── 测试集: 15% (149 人) — Treadmill held-out
+外部测试: PAMAP2 (14 人全部) + PPG_FieldStudy (15 人全部)
 ```
 
 ---
 
-## 5. 评估体系
+## 3. 探索性数据分析（Step 2 完成 ✅）
 
-### 5.1 整体指标
+已完成分析见 `Step2_分析报告.md`，核心结论：
 
-| 指标 | 公式 | 目标 |
+| 发现 | 依据 |
+|------|------|
+| ramp_up 阶段 HR-MET 相关性最强 | R²=0.52（线性）、0.61（二次） |
+| BMI/Age/Sex 全部必须入模型 | ANCOVA p≈0 |
+| HR 滞后 MET ~32s | CCF 峰值 |
+| 二次多项式优于线性 | ΔR²=+0.082 |
+| 高 MET 组 99% 女性（年轻+低 BMI） | 交叉分组分析 |
+
+**决策**：模型必须接收 Age/BMI/Sex + HR 时间窗口 ≥32s，应能表达非线性。
+
+---
+
+## 4. 核心模型：个性化神经 ODE
+
+### 4.1 模型架构
+
+改编自 Nazaret et al. (2023)，核心创新：**校准编码器 + Subject Embedding 双路径个体化**。
+
+```
+输入: HR_target(t-w:t) + calibration(60s HR+MET) + static(Age,BMI,Sex) + subject_idx
+        │                         │                    │              │
+        ▼                         ▼                    ▼              ▼
+┌───────────────────┐  ┌─────────────────────┐  ┌──────────┐  ┌──────────────┐
+│  HR Encoder (TCN) │  │ CalibrationEncoder  │  │   MLP    │  │ SubjectEmb   │
+│  → h_HR (target)  │  │ (1D-CNN, HR+MET→z) │  │ static→z │  │ idx → z_subj │
+└────────┬──────────┘  └──────────┬──────────┘  └────┬─────┘  └──────┬───────┘
+         │                        │                  │               │
+         │              ┌─────────┴──────────┐       │               │
+         │              │ has_calibration?   │       │               │
+         │              │ YES → z_calib      │       │               │
+         │              │ NO  → zero_vec     │       │               │
+         │              └─────────┬──────────┘       │               │
+         │                        │                  │               │
+         │              ┌─────────┴──────────┐       │               │
+         │              │ subject_idx >=0 ?  │       │               │
+         │              │ YES → z_subj       │       │               │
+         │              │ NO  → zero_vec     │       │               │
+         │              └─────────┬──────────┘       │               │
+         │                        │                  │               │
+         └────────────────────────┼──────────────────┘               │
+                                  ▼                                  │
+                    z = h_HR + z_calib + z_subj + MLP(static)        │
+                                  │                                   │
+                                  ▼                                   │
+                    ┌─────────────────────────┐                       │
+                    │  ODE Decoder (MLP)      │                       │
+                    │  → HR_min,HR_max,A,B,α,β│                       │
+                    └────────────┬────────────┘                       │
+                                 │                                    │
+                                 ▼                                    │
+                    ODE solver → MET_pred(t)                          │
+```
+
+### 4.2 关键组件
+
+| 组件 | 输入 | 输出 | 说明 |
+|------|------|------|------|
+| **CalibrationEncoder** | (60, 2) HR+MET | z_calib (d) | 1D-CNN，从校准段提取个人生理特征 |
+| **SubjectEmbedding** | subject_idx | z_subj (d) | 查表 Embedding，端到端学习 |
+| **HR Encoder** | (30,) HR | h_HR (d) | TCN/1D-CNN，编码目标窗口 HR |
+| **ODE Decoder** | z (3d) | 6 个 ODE 参数 | MLP → HR_min, HR_max, A, B, α, β |
+| **static MLP** | (3,) | z_static (d) | Age/BMI/Sex → 特征向量 |
+
+### 4.3 数据层设计
+
+每个 workout 的 ramp_up 段被分为校准区和目标区：
+
+```
+ramp_up: [0 ──── 60s ────][60s ──── 90s ──][90s ──── 120s ──] ...
+          ← calibration →  ← target chunk 0 → ← target chunk 1 →
+```
+
+从同一个 workout 可生成 4 种训练样本（数据增强）：
+
+```
+场景 A: calib=real,  idx=valid  → 全量路径 (50%)
+场景 B: calib=zeros, idx=valid  → 无校准路径 (20%)
+场景 C: calib=real,  idx=-1     → 仅校准路径 (20%)
+场景 D: calib=zeros, idx=-1     → 纯静态路径 (10%)
+```
+
+四种场景的 target 数据相同，仅 context 和 idx 不同——等价于多任务数据增强。总样本量 ≈ 78K × 4 ≈ 312K。
 |------|------|------|
-| RMSE | $\sqrt{\frac{1}{N}\sum(MET_{pred} - MET_{true})^2}$ | < 1.5 MET |
-| MAE | $\frac{1}{N}\sum\|MET_{pred} - MET_{true}\|$ | < 1.0 MET |
-| $R^2$ | 决定系数 | > 0.65 |
-| Pearson $r$ | 预测值与真实值的相关系数 | > 0.80 |
+| Subject Embedding | Nazaret | 每人一个可学习向量 z（8-16 维） |
+| HR Encoder | TCN/LSTM | 将 30s HR 波形编码为特征向量 |
+| MET Decoder | MLP | 从 z + h_HR → MET(t) |
 
-### 5.2 分阶段评估（关键！）
+### 4.3 两种实现路径
 
-按 Stage II 的分阶段方式，**分别报告各阶段的误差**：
+#### 路径 A：ODE 逆向求解（更物理）
 
-| 阶段 | Speed 条件 | 预期难度 | 目标 RMSE |
-|------|------------|----------|-----------|
-| **Rest_Pre** | Speed=0, 运动前 | 容易（HR 低且稳定） | < 0.5 MET |
-| **Transition_Up** | Speed 上升中 | **最难**（HR 滞后于 Speed） | < 2.0 MET |
-| **Exercise_Steady** | Speed > 0 且稳定 | 中等（HR 趋于稳态） | < 1.5 MET |
-| **Transition_Down** | Speed 下降中 | **难**（HR 恢复滞后） | < 2.0 MET |
-| **Rest_Post** | Speed=0, 运动后 | 中等（HR 缓慢下降） | < 1.0 MET |
+$$\frac{d\hat{MET}}{dt} = f_\theta(z, HR(t), \hat{MET}(t))$$
 
-### 5.3 分层评估
+用 ODE solver 从 HR 轨迹求解 MET 轨迹。$f_\theta$ 是以个体表示 z 为条件的神经网络。
 
-按 Age×Sex×BMI 组合分别报告误差，找出模型在哪些人群上表现最差（指导后续改进）。
+#### 路径 B：编码器-解码器（更直接，首选）
 
-### 5.4 消融实验
+HR Encoder → 特征 → 与 z 拼接 → MLP Decoder → MET(t)。纯监督学习，更易训练和调试。
 
-| 实验 | 使用的特征 | 目的 |
-|------|-----------|------|
-| A | 仅 HR_now | 证明单一 HR 不够 |
-| B | HR_now + 个体画像 | 个体化的价值 |
-| C | HR_now + 时间特征 | 时间窗口的价值 |
-| D | HR_now + 个体画像 + 时间特征 | **完整模型** |
-| E | D - HR_delta 特征 | 趋势特征的价值 |
-| F | D - 个体画像 | 个体特征的价值 |
+### 4.4 损失函数
+
+$$\mathcal{L} = \frac{1}{N}\sum_{i,t} (MET_{pred}^{(i)}(t) - MET_{true}^{(i)}(t))^2 + \lambda_{emb} \|z_i\|_2^2 + \lambda_{dec} \|\theta_{dec}\|_2^2$$
 
 ---
 
-## 6. 输出规划
+## 5. 基准模型（文献调研）
 
-### 6.1 文件结构
+基于 Babakhani et al. (BMVC 2025, arXiv:2511.09276) 的系统对比研究，以及 Song et al. (Scientific Reports, 2025) 的可解释深度学习工作：
 
-```
-数据相关的实验/
-├── analysis_scripts/
-│   └── stage5_hr2met.m              # 主分析脚本
-│
-├── analysis_output/
-│   ├── tables/
-│   │   └── stage_05/
-│   │       ├── hr2met_feature_matrix.csv       # 特征矩阵（抽样的）
-│   │       ├── hr2met_model_comparison.csv     # 模型对比表
-│   │       ├── hr2met_phase_error.csv          # 分阶段误差表
-│   │       ├── hr2met_stratified_error.csv     # 分层误差表
-│   │       └── hr2met_ablation_results.csv     # 消融实验结果
-│   │
-│   ├── figures/
-│   │   └── stage_05/
-│   │       ├── hr2met_scatter_pred_vs_true.png      # 预测 vs 真实散点
-│   │       ├── hr2met_bland_altman.png               # Bland-Altman 图
-│   │       ├── hr2met_phase_error_bar.png            # 分阶段误差柱状图
-│   │       ├── hr2met_feature_importance.png         # 特征重要性
-│   │       ├── hr2met_error_by_age_bmi.png           # 误差热力图(Age×BMI)
-│   │       ├── hr2met_example_trajectory_good.png    # 好案例：某受试者全轨迹
-│   │       └── hr2met_example_trajectory_bad.png     # 坏案例：某受试者全轨迹
-│   │
-│   └── reports/
-│       └── stage_05_hr2met_report.md        # 分析报告
-```
+| 模型 | 类型 | 参数量 | 预期 RMSE | 用途 |
+|------|------|--------|-----------|------|
+| 二次回归 | 统计 | 3 | ~2.0 MET | 下界（Step 2） |
+| MLP | 深度学习 | ~5K | ~1.8 MET | 静态基线 |
+| TCN | 时序 CNN | ~50K | ~1.5 MET | 时序基线 |
+| LSTM+Attention | 时序 | ~30K | ~1.3 MET | 时序基线 |
+| **Encoder-Decoder + Embedding** | 混合 | ~20K | ~1.0 MET | **本项目** |
 
-### 6.2 最终交付物
+> Babakhani et al. 发现 Transformer 在代谢率估计上最优（RMSE 0.87 W/kg），但使用 5 个传感器信号。Song et al. 用 ECG+ACC 达 RMSE 1-1.37 MET。我们仅用 HR，TCN/LSTM 作为更实际的时序基线。
 
-1. **模型参数文件**（`.mat` 或 JSON）：可直接加载推理
-2. **特征提取函数**（`.m`）：`features = extract_hr_window_features(hr_signal, fs, window_sec)`
-3. **推理函数**（`.m`）：`met_est = hr2met_predict(hr_window, subject_profile, model)`
-4. **误差说明表**：用户调用时知道不确定性
+### 5.1 消融实验设计
+
+| 实验 | 模型 | 输入 | 目的 |
+|------|------|------|------|
+| A | 二次回归 | MET(t), Age, BMI, Sex | 统计下界 |
+| B | MLP | HR(t), Age, BMI, Sex | 无时序信息的基线 |
+| C | TCN | HR(t-30:t), Age, BMI, Sex | 时序建模的价值 |
+| D | TCN + Embedding | HR(t-30:t) + z | 个体化的价值 |
+| E | **Encoder-Decoder + z** | HR(t-30:t) + z | **完整模型** |
 
 ---
 
-## 7. 实施步骤（分 5 步走）
+## 6. 评估体系
 
-### Step 5.1：数据准备 + 标签构建（预计 1 个脚本）
+### 6.1 整体指标
 
-**文件**：`stage5_hr2met.m` 的 Part 1
+| 指标 | 目标 |
+|------|------|
+| RMSE | < 1.5 MET |
+| MAE | < 1.0 MET |
+| R² | > 0.65 |
 
-- [x] 加载 Treadmill 数据
-- [ ] 计算 `MET_true`（从 VO2 + Weight）
-- [ ] 数据清洗
-- [ ] 按 ID 做训练/验证/测试划分（70/15/15）
-- [ ] 保存划分结果（确保可复现）
+### 6.2 分阶段评估
 
-### Step 5.2：特征工程 + 特征矩阵构建
+| 阶段 | 目标 RMSE |
+|------|-----------|
+| warm_up | < 1.0 MET |
+| ramp_up | < 1.5 MET |
+| drop_off | < 2.0 MET |
 
-- [ ] 实现 `extract_hr_window_features()` 函数
-- [ ] 对每个 ID_test，在每个时间点构建特征向量
-- [ ] 处理窗口边界（前 30s 无法构建完整窗口的时间点 → 跳过或做前向填充）
-- [ ] 输出特征矩阵的统计摘要（均值、方差、缺失率）
+### 6.3 外部验证
 
-### Step 5.3：基线模型训练 + 消融实验
-
-- [ ] OLS-静态（仅 HR_now）
-- [ ] OLS-窗口（全特征线性）
-- [ ] Lasso（自动特征选择）
-- [ ] 消融实验 A-F
-- [ ] 输出模型对比表
-
-### Step 5.4：非线性模型 + 对比
-
-- [ ] 随机森林
-- [ ] （可选）轻量 MLP
-- [ ] 与线性模型对比
-- [ ] 决定最终模型
-
-### Step 5.5：全面评估 + 可视化 + 报告
-
-- [ ] 分阶段误差评估
-- [ ] 分层误差评估
-- [ ] 好案例 + 坏案例可视化
-- [ ] 特征重要性分析
-- [ ] 撰写完整报告
+在 PAMAP2 和 PPG_FieldStudy 上零样本评估，观察泛化能力。
 
 ---
 
-## 8. 关键决策点
+## 7. 实施步骤
 
-### 8.1 窗口长度 $w$
-
-| $w$ | 优点 | 缺点 |
-|-----|------|------|
-| 15s | 响应快 | 可能不够平滑 |
-| **30s** | **推荐：与 VO2 kinetics τ 匹配** | — |
-| 60s | 信息更多 | 响应延迟大 |
-
-**建议**：先用 30s，再对比 15s 和 60s。
-
-### 8.2 是否按 ID_test 分段建模
-
-**建议**：不做。因为最终产品是对任意 HR 波形做推断，不应依赖"知道当前是哪段 test"。
-
-但评估时**必须分阶段报告误差**，让用户知道模型在不同场景下的可靠性。
-
-### 8.3 是否区分热身阶段
-
-热身阶段（Speed=5 km/h）的生理响应与正式跑步不同（肌肉温度、血流分配尚未达到稳态）。
-
-**建议**：训练时保留热身数据（增加数据多样性），但评估时单独标注热身阶段的误差。
+| Step | 内容 | 状态 |
+|------|------|------|
+| Step 0 | 环境搭建 + 数据探索 | ✅ |
+| Step 1 | 数据准备 + 标签构建 | ✅ |
+| Step 2 | HR↔MET 相关性 & 分层分析 | ✅ |
+| **Step 3** | **模型实现 + 训练流水线** | 🟡 |
+| Step 4 | 消融实验 + 基准对比 | ⚪ |
+| Step 5 | 外部验证（PAMAP2 + PPG） | ⚪ |
+| Step 6 | 全面评估 + 报告 | ⚪ |
 
 ---
 
-## 9. 预期成果与局限
+## 8. 关键决策记录
 
-### 9.1 预期可以做到的
-
-- ✅ 从 30s HR 窗口 → 推断当前 MET，误差控制在 ±1.5 MET 以内
-- ✅ 区分"静止 vs 运动"状态（二分类准确率 > 95%）
-- ✅ 区分"轻度 vs 中度 vs 剧烈"活动（三分类准确率 > 75%）
-- ✅ 对训练集覆盖的人群（6-65 岁）有效
-
-### 9.2 做不到的（诚实声明）
-
-- ❌ 无法区分"情绪激动导致的高 HR"和"运动导致的高 HR"（这是 HR 单信号的根本局限）
-- ❌ 对训练集未覆盖人群（如 65 岁以上、特定疾病人群）精度未知
-- ❌ 在 Transition 阶段（HR 快速变化时）误差会明显增大
-- ❌ 不能替代气体代谢分析（VO2 测量）的精度
-
-### 9.3 后续可能的增强方向
-
-- 加入 HRV 特征（SDNN、RMSSD 等）→ 需要 PPG/ECG 原始信号
-- 加入加速度信号 → 多模态融合（PPG-DaLiA、PAMAP2 数据可用）
-- 用 L_model 动力学方程作为物理约束 → 混合模型
-- 迁移到可穿戴设备 → 需要处理更低采样率、更多噪声的 HR 数据
+| 决策 | 选择 | 原因 |
+|------|------|------|
+| 模型路线 | 神经 Encoder-Decoder + Embedding | 可解释 + 个体化，已有 ode/ 代码基础 |
+| 基准模型 | TCN + LSTM | Babakhani 2025 系统对比 |
+| 窗口长度 | 30s | CCF τ*=32s |
+| 必须特征 | Age, BMI, Sex | ANCOVA p≈0 |
+| 训练数据 | 仅 Treadmill | 唯一有金标准 MET 的源 |
+| 外部测试 | PAMAP2 + PPG | 零样本泛化评估 |
 
 ---
 
-## 10. 快速检查清单
+## 9. 参考文献
 
-| 检查项 | 状态 |
-|--------|------|
-| 数据可复现（随机种子固定） | ☐ |
-| 训练/测试按受试者划分（非按行） | ☐ |
-| 分阶段评估（不只看总体 RMSE） | ☐ |
-| 消融实验（证明每个特征组的价值） | ☐ |
-| 好/坏案例可视化 | ☐ |
-| 模型最终大小 < 100KB | ☐ |
-| 推理代码独立可用 | ☐ |
-| 误差说明文档 | ☐ |
-
----
-
-> **下一步**：开始实施 Step 5.1，创建 `stage5_hr2met.m` 第一部分（数据加载 + MET 标签构建 + 数据划分）。
+1. Nazaret et al. "Modeling Personalized Heart Rate Response to Exercise and Environmental Factors with Wearables Data." *NPJ Digital Medicine*, 2023.
+2. Babakhani et al. "Deep Learning for Metabolic Rate Estimation from Biosignals: A Comparative Study." *BMVC Workshop*, 2025. arXiv:2511.09276.
+3. Song et al. "Interpretable Deep Learning for Personalized Energy Expenditure Prediction Using ECG and Acceleration Signals." *Scientific Reports*, 2025.
+4. Kim & Seong. "A Personalized Energy Expenditure Estimation Method Using Modified MET and Heart Rate-Based DQN." *Sensors*, 2025.
