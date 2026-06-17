@@ -1,5 +1,6 @@
 # HR2MET - 数据文件（不上传 GitHub）
 extra_data/
+data/
 
 # MATLAB 临时文件
 *.m~

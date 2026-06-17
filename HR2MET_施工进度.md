@@ -61,21 +61,25 @@
 - [x] hr2met_collate_fn + make_dataloaders
 - [x] 输出 78K train / 18K val / 17K test chunks
 
-### 3.2 校准数据 + 四种场景构造 🔲 设计中
-- [ ] 每个 workout 前 60s 提取为 calibration context (HR+MET)
-- [ ] context 之后的片段作为 target chunks
-- [ ] 四种场景样本生成 (A/B/C/D: 有/无校准 × 内部/外部)
-- [ ] subject_idx 映射 (0~854 有效, -1 外部)
-- [ ] 数据增强: 同 target 配不同 context/idx → 4x 样本量
-- [ ] 更新 collate_fn 支持 context 字段
+### 3.2 校准数据 + 四种场景构造 ✅
+- [x] 每个 workout 随机采样校准段 + 重叠补零 + 跨越检测
+- [x] 四种场景样本生成 (A/B/C/D) + 场景比例采样
+- [x] subject_idx 映射 (0~854 有效, -1 外部)
+- [x] collate_fn 支持 context + scene + subject_idx 字段
+- [x] 输出 312K train / 72K val / 67K test samples
 
-### 3.3 模型实现
-- [ ] CalibrationEncoder (1D-CNN, HR+MET → z_calib)
-- [ ] SubjectEmbedding (nn.Embedding, idx → z_subj)
-- [ ] HR Encoder (TCN/1D-CNN, HR_target → h_HR)
-- [ ] ODE Decoder (MLP: z → HR_min, HR_max, A, B, α, β)
-- [ ] static MLP (Age/BMI/Sex → z_static)
+### 3.3 模型实现 (v1: Encoder-Decoder) 🟡
+- [ ] CalibrationEncoder (CausalCNN, 60→2→d)
+- [ ] HR Encoder (CausalCNN, 30→d)
+- [ ] SubjectEmbedding (nn.Embedding, n→d)
+- [ ] static MLP (DenseNN, 3→d)
+- [ ] MET Decoder (DenseNN, d→30)
 - [ ] 训练循环 (MSE + Embedding L2 reg)
+
+### 3.4 模型实现 (v2: 神经 ODE) ⚪ 规划中
+- [ ] ODE Decoder (MLP: z → A, B, α, β, hr_min, hr_max)
+- [ ] ODE solver (odeint, HR 为驱动, MET 为状态)
+- [ ] v1 vs v2 性能对比
 
 ### 3.3 PAMAP2 + PPG 数据适配
 - [ ] PAMAP2: .dat -> HR + 活动标签 -> MET

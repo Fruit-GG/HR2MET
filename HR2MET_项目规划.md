@@ -93,13 +93,58 @@ Treadmill 数据：**Speed → MET 线性插值**（`Speed2MET()` 校准表）�
 
 **决策**：模型必须接收 Age/BMI/Sex + HR 时间窗口 ≥32s，应能表达非线性。
 
+**数据阶段选择**：训练仅使用 ramp_up 阶段。
+
+| 阶段 | R² | 决策 | 原因 |
+|------|-----|------|------|
+| ramp_up | 0.61 | ✅ 训练 | HR 和 MET 同步上升，因果映射清晰，覆盖全 MET 范围 [7, 23] |
+| warm_up | 0.13 | ❌ 排除 | MET 几乎不变，训练信号太弱 |
+| drop_off | 0.19 | ❌ 排除 | HR→MET 有回滞（同一 HR 对应两个 MET），OD E 因果假设不成立 |
+
+> `build_dataframe` 已预留 `phases` 参数，后续可扩展。Step 5 外部验证时用 PAMAP2/PPG 的全阶段数据测试泛化能力。 |
+
 ---
 
-## 4. 核心模型：个性化神经 ODE
+## 4. 核心模型：两阶段路线
 
-### 4.1 模型架构
+### 4.0 v1 vs v2 对比
 
-改编自 Nazaret et al. (2023)，核心创新：**校准编码器 + Subject Embedding 双路径个体化**。
+| | v1: Encoder-Decoder | v2: 神经 ODE |
+|------|------|------|
+| **策略** | 纯监督学习 | ODE solver + 物理先验 |
+| **复杂度** | 低，易调试 | 高，需调 ODE 稳定性 |
+| **可解释性** | 中等（Embedding 可解释） | 高（ODE 参数有生理含义） |
+| **复用 Apple 代码** | CausalCNN, CNNEncoder, DenseNN | + ODEModel.forward + odeint |
+| **开发周期** | 1 天 | 2-3 天 |
+| **预期 R²** | 0.65~0.70 | 0.68~0.75 |
+
+**路线**：先完成 v1 验证数据流和校准编码器有效性 → 再实现 v2 追求极致性能 → Step 4 消融对比。
+
+### 4.1 v1 架构：Encoder-Decoder + Calibration
+
+```
+batch = {hr_context, met_context, heart_rate, activity, static, subject_idx, scene}
+                              │
+        ┌─────────────────────┼──────────────────────┐
+        ▼                     ▼                      ▼
+ CalibrationEncoder      HR Encoder           static MLP + SubjectEmbedding
+ (CausalCNN, 60×2→d)    (CausalCNN, 30→d)    (MLP 3→d)   (Embedding idx→d)
+        │                     │                      │
+        ├─ scene B/D → 全零输入 → 输出≈0             │
+        │                     │                      │
+        └─────────────────────┼──────────────────────┘
+                              ▼
+                    z = z_calib + h_HR + z_static + z_subj
+                              │
+                              ▼
+                    MET Decoder (DenseNN, d→30)
+                              │
+                              ▼
+                         MET_pred (30,)
+                         Loss = MSE(MET_pred, MET_true)
+```
+
+### 4.2 v2 架构：神经 ODE（规划中）
 
 ```
 输入: HR_target(t-w:t) + calibration(60s HR+MET) + static(Age,BMI,Sex) + subject_idx
@@ -148,14 +193,25 @@ Treadmill 数据：**Speed → MET 线性插值**（`Speed2MET()` 校准表）�
 
 ### 4.3 数据层设计
 
-每个 workout 的 ramp_up 段被分为校准区和目标区：
+每个 workout 随机采样一段 60s 校准段。target chunk 可部分与校准段重叠：
 
 ```
-ramp_up: [0 ──── 60s ────][60s ──── 90s ──][90s ──── 120s ──] ...
-          ← calibration →  ← target chunk 0 → ← target chunk 1 →
+calibration = [200s, 260s] (随机采样)
+
+Chunk [190, 220]: 前10s 非校准 → 保留, 后20s 校准 → 补0
+  → [HR(190:200), 0,0,...,0]
+
+Chunk [255, 285]: 前5s 校准 → 补0, 后25s 非校准 → 保留
+  → [0,0,...,0, HR(260:285)]
+
+Chunk [210, 240]: 全部在校准内 → 全部补0
+
+❌ 跨越检测: 若 chunk_size > 60s 且 chunk 两端非校准+中间校准 → 跳过该 chunk
 ```
 
-从同一个 workout 可生成 4 种训练样本（数据增强）：
+**补零的含义**：示意模型"这段时间的 MET 未知"，模型需从 HR 窗口的非零部分推断。这比完全丢弃校准区的 chunk 保留了更多训练信号。
+
+从同一个 workout 可生成 4 种训练样本：
 
 ```
 场景 A: calib=real,  idx=valid  → 全量路径 (50%)
@@ -163,8 +219,6 @@ ramp_up: [0 ──── 60s ────][60s ──── 90s ──][90s ─�
 场景 C: calib=real,  idx=-1     → 仅校准路径 (20%)
 场景 D: calib=zeros, idx=-1     → 纯静态路径 (10%)
 ```
-
-四种场景的 target 数据相同，仅 context 和 idx 不同——等价于多任务数据增强。总样本量 ≈ 78K × 4 ≈ 312K。
 |------|------|------|
 | Subject Embedding | Nazaret | 每人一个可学习向量 z（8-16 维） |
 | HR Encoder | TCN/LSTM | 将 30s HR 波形编码为特征向量 |
