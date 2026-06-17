@@ -2,7 +2,7 @@
 
 > 核心理念：不靠 Speed/VO₂，仅凭 HR 波形 + 个体特征 → 神经 ODE → MET
 > 模型：个性化神经 ODE（改编自 Nazaret et al., NPJ Digital Medicine, 2023）
-> 创建日期：2026-06-09 | 修订：2026-06-16
+> 创建日期：2026-06-09 | 修订：2026-06-17
 
 ---
 
@@ -112,13 +112,14 @@ Treadmill 数据：**Speed → MET 线性插值**（`Speed2MET()` 校准表）�
 | | v1: Encoder-Decoder | v2: 神经 ODE |
 |------|------|------|
 | **策略** | 纯监督学习 | ODE solver + 物理先验 |
-| **复杂度** | 低，易调试 | 高，需调 ODE 稳定性 |
-| **可解释性** | 中等（Embedding 可解释） | 高（ODE 参数有生理含义） |
-| **复用 Apple 代码** | CausalCNN, CNNEncoder, DenseNN | + ODEModel.forward + odeint |
-| **开发周期** | 1 天 | 2-3 天 |
-| **预期 R²** | 0.65~0.70 | 0.68~0.75 |
+| **ODE 形式** | — | dMET/dt = k·(α·HR+β-MET) |
+| **solver** | — | 欧拉法 (step=0.5, 纯 PyTorch) |
+| **参数约束** | — | output_bounds: sigmoid→[low,high] |
+| **Test RMSE** | **1.18 MET** ✅ | 3.56 MET ❌ |
+| **参数量** | 1.77M | 1.66M |
 
-**路线**：先完成 v1 验证数据流和校准编码器有效性 → 再实现 v2 追求极致性能 → Step 4 消融对比。
+**结论**：一阶线性 ODE 过于简单，V1 作为当前主力模型。
+V2 改进方向：让 f(HR) 变成小 MLP 或引入第二状态变量。
 
 ### 4.1 v1 架构：Encoder-Decoder + Calibration
 
@@ -188,7 +189,7 @@ batch = {hr_context, met_context, heart_rate, activity, static, subject_idx, sce
 | **CalibrationEncoder** | (60, 2) HR+MET | z_calib (d) | 1D-CNN，从校准段提取个人生理特征 |
 | **SubjectEmbedding** | subject_idx | z_subj (d) | 查表 Embedding，端到端学习 |
 | **HR Encoder** | (30,) HR | h_HR (d) | TCN/1D-CNN，编码目标窗口 HR |
-| **ODE Decoder** | z (3d) | 6 个 ODE 参数 | MLP → HR_min, HR_max, A, B, α, β |
+| **ODE 参数解码器** | z (32d) | k,α,β (3 个) | MLP(32→16→3) → sigmoid → output_bounds |
 | **static MLP** | (3,) | z_static (d) | Age/BMI/Sex → 特征向量 |
 
 ### 4.3 数据层设计
@@ -310,12 +311,13 @@ $$\mathcal{L} = \frac{1}{N}\sum_{i,t} (MET_{pred}^{(i)}(t) - MET_{true}^{(i)}(t)
 
 | 决策 | 选择 | 原因 |
 |------|------|------|
-| 模型路线 | 神经 Encoder-Decoder + Embedding | 可解释 + 个体化，已有 ode/ 代码基础 |
+| 模型路线 | V1 Encoder-Decoder 为主力 | V1 RMSE 1.18 vs V2 3.56 MET |
 | 基准模型 | TCN + LSTM | Babakhani 2025 系统对比 |
-| 窗口长度 | 30s | CCF τ*=32s |
+| 窗口长度 | 180s | 配合 context=180s 覆盖 ramp_up |
 | 必须特征 | Age, BMI, Sex | ANCOVA p≈0 |
-| 训练数据 | 仅 Treadmill | 唯一有金标准 MET 的源 |
+| 训练数据 | 仅 Treadmill ramp_up | 唯一有金标准 MET 的源 |
 | 外部测试 | PAMAP2 + PPG | 零样本泛化评估 |
+| ODE 参数约束 | output_bounds (sigmoid) | 参照 ode/modules_dense_nn.py |
 
 ---
 

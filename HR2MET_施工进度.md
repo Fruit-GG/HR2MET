@@ -2,14 +2,14 @@
 
 > 项目：神经 ODE 模型从 HR 波形推断 MET
 > 仓库：https://github.com/Fruit-GG/HR2MET.git
-> 最后更新：2026-06-16
+> 最后更新：2026-06-17
 
 ---
 
 ## 总体进度
 
 ```
-███████████░░░░░░░░░  55%  整体进度
+█████████████░░░░░░░  65%  整体进度
 ```
 
 | 阶段 | 状态 | 完成日期 |
@@ -17,7 +17,7 @@
 | Step 0：环境搭建 & 数据探索 | 🟢 已完成 | 2026-06-15 |
 | Step 1：数据准备 + 标签构建 | 🟢 已完成 | 2026-06-15 |
 | Step 2：HR↔MET 相关性 & 分层分析 | 🟢 已完成 | 2026-06-16 |
-| Step 3：模型实现 + 训练流水线 | 🟡 进行中 | — |
+| Step 3：模型实现 + 训练流水线 | � 已完成 | 2026-06-17 |
 | Step 4：消融实验 + 基准对比 | ⚪ 未开始 | — |
 | Step 5：外部验证（PAMAP2 + PPG） | ⚪ 未开始 | — |
 | Step 6：全面评估 + 可视化 + 报告 | ⚪ 未开始 | — |
@@ -68,34 +68,41 @@
 - [x] collate_fn 支持 context + scene + subject_idx 字段
 - [x] 输出 312K train / 72K val / 67K test samples
 
-### 3.3 模型实现 (v1: Encoder-Decoder) 🟡
-- [ ] CalibrationEncoder (CausalCNN, 60→2→d)
-- [ ] HR Encoder (CausalCNN, 30→d)
-- [ ] SubjectEmbedding (nn.Embedding, n→d)
-- [ ] static MLP (DenseNN, 3→d)
-- [ ] MET Decoder (DenseNN, d→30)
-- [ ] 训练循环 (MSE + Embedding L2 reg)
+### 3.3 模型实现 (v1: Encoder-Decoder) ✅
+- [x] CalibrationEncoder (CausalCNN, chunk_size×2→32)
+- [x] HRTargetEncoder (CausalCNN, chunk_size→32)
+- [x] SubjectEmbedding (nn.Embedding, 855→32)
+- [x] StaticEncoder (DenseNN, 3→32)
+- [x] MET Decoder (DenseNN, 32→128→64→chunk_size)
+- [x] 训练循环 (MSE + Embedding L2 reg, early stopping patience=15)
+- [x] **Test RMSE: 1.18 MET** (1.77M params)
 
-### 3.4 模型实现 (v2: 神经 ODE) ⚪ 规划中
-- [ ] ODE Decoder (MLP: z → A, B, α, β, hr_min, hr_max)
-- [ ] ODE solver (odeint, HR 为驱动, MET 为状态)
-- [ ] v1 vs v2 性能对比
+### 3.4 模型实现 (v2: 神经 ODE) ✅
+- [x] ODE: dMET/dt = k·(α·HR(t) + β - MET(t)), MET(0)=met_context[-1]
+- [x] ODE 参数解码器: z → Linear→Softplus→Linear(3) → sigmoid→output_bounds
+- [x] 欧拉法 solver (纯 PyTorch, 无 torchdiffeq 依赖), step_size=0.5
+- [x] output_bounds: k∈[0,10], α∈[0,0.15], β∈[-10,5]
+- [x] **Test RMSE: 3.56 MET** (1.66M params) — ODE 形式过简, V1 更优
+- [x] v1 vs v2 性能对比 ✅ 已完成, V1 胜出
 
-### 3.3 PAMAP2 + PPG 数据适配
+### 3.5 PAMAP2 + PPG 数据适配
 - [ ] PAMAP2: .dat -> HR + 活动标签 -> MET
 - [ ] PPG_FieldStudy: .h5 -> HR + 活动标签 -> MET
 - [ ] 统一输入格式
 
-### 3.4 训练配置
+### 3.6 训练配置
 | 超参 | 默认值 |
 |------|--------|
-| window | 30s |
-| batch_size | 64 |
+| chunk_size | 180s |
+| context_size | 180s |
+| batch_size | 128 |
 | lr | 1e-3 |
-| embedding_dim | 8 |
-| encoder_channels | 64,128,256 |
-| decoder_hidden | 128,64 |
+| embedding_dim | 32 |
+| calib_encoder_channels | 2,64,128,256 |
+| hr_encoder_channels | 1,64,128,256 |
+| decoder_layers | 128,64 |
 | lambda_emb | 0.01 |
+| gradient_clip | 5.0 |
 
 ## Step 4：消融实验 + 基准对比 ⚪
 

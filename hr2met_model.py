@@ -46,11 +46,13 @@ class HR2METModelConfig:
 
     # ODE 配置 (v2 专用)
     ode_hidden: int = 16            # ODE 参数解码器隐藏层
-    ode_step_size: float = 0.5      # ODE solver 步长
+    ode_step_size: float = 0.5      # ODE solver 子步长
+    target_mlp_hidden: int = 8      # MLP(HR) 隐藏层维度
 
     # ODE 参数约束 (output_bounds 风格: sigmoid → [low, high])
     ode_param_bounds: dict = field(default_factory=lambda: {
-        "k": (0.0, 10.0), "alpha": (0.0, 0.15), "beta": (-10.0, 5.0)})
+        "k1_base": (0.0, 10.0), "k1_delta": (0.0, 8.0), "k2": (0.0, 25.0),
+        "k_ff": (0.0, 5.0), "mlp_out": (-5.0, 5.0)})
 
     # training
     seed: int = 42
@@ -203,21 +205,23 @@ class HR2METModel(nn.Module):
 # ============================================================
 class HR2METODEModel(nn.Module):
     """
-    v2: 神经 ODE — 编码器 + ODE solver。
-    
-    复用 v1 的四个编码器，用一阶低通 ODE 替代 MLP Decoder:
-    
-      dMET/dt = exp(k) * (α·HR(t) + β - MET(t))
-      MET(0)  = met_context[-1]  (校准段最后一个 MET)
-    
-    k, α, β 由 z 通过小 MLP 预测 → 个体化。
-    
-    场景处理同 v1。
+    v2.2: 两状态 ODE + 自适应 k₁ + 非线性 MLP(HR)
+
+    编码器同 v1，ODE 替代 Decoder:
+
+      dMET/dt = k₁(|dHR/dt|, z) · (D - MET) + k_ff · d(MLP(HR))/dt  ← 前馈补偿滞后
+      dD/dt   = k₂(z)            · (MLP(HR) - D)
+      MET(0)  = met_context[-1], D(0) = MET(0)
+
+    k₁ = k₁_base + k₁_delta · |dHR/dt|  — 自适应速率
+    k_ff: 前馈增益 — 目标变化时直接“预判”MET 走向，消除纯反馈的固有滞后
     """
 
     def __init__(self, config: HR2METModelConfig):
         super().__init__()
         d = config.embedding_dim
+        h = config.ode_hidden
+        mh = config.target_mlp_hidden
         torch.manual_seed(config.seed)
 
         # 复用 v1 编码器
@@ -226,17 +230,19 @@ class HR2METODEModel(nn.Module):
         self.subject_embedding = nn.Embedding(config.n_subjects, d, max_norm=5.0)
         self.static_encoder = StaticEncoder(3, d)
 
-        # ODE 参数解码器: z → (k, α, β)
-        h = config.ode_hidden
+        # MLP(HR): 非线性稳态 HR→MET 映射
+        self.target_mlp = nn.Sequential(
+            nn.Linear(1, mh), nn.Softplus(),
+            nn.Linear(mh, 1))
+
+        # ODE 参数解码器: z → (k1_base, k1_delta, k2, k_ff)
         self.ode_param_decoder = nn.Sequential(
             nn.Linear(d, h), nn.Softplus(),
-            nn.Linear(h, 3))  # 输出 (k_raw, α_raw, β_raw)
+            nn.Linear(h, 4))
 
         self.config = config
-        self._hooked_hr = None
 
     def _encode(self, batch):
-        """编码器部分，与 v1 完全相同。"""
         z_calib = self.calib_encoder(batch["hr_context"], batch["met_context"])
         h_hr = self.hr_encoder(batch["heart_rate"])
         idx = batch["subject_idx"].clone()
@@ -248,51 +254,75 @@ class HR2METODEModel(nn.Module):
         return h_hr + z_calib + z_subj + z_static
 
     def forward(self, batch):
-        """
-        返回 ODE 求解的 MET 轨迹, shape (B, T) 其中 T=chunk_size.
-        ODE 参数通过 output_bounds 风格约束到合理范围。
-        """
-        z = self._encode(batch)
-        raw = self.ode_param_decoder(z)  # (B, 3)
-        s = torch.sigmoid(raw)            # (B, 3) ∈ (0,1)
+        z = self._encode(batch)                     # (B, d)
+        hr = batch["heart_rate"]                     # (B, T) 标准化
 
+        # --- MLP(HR): 稳态目标 (B, T) ---
+        hr_flat = hr.reshape(-1, 1)
+        target_flat = self.target_mlp(hr_flat)       # (B*T, 1)
+        s_mlp = torch.sigmoid(target_flat)
+        lo, hi = self.config.ode_param_bounds["mlp_out"]
+        target = (s_mlp * (hi - lo) + lo).reshape(hr.shape)  # (B, T)
+
+        # --- ODE 参数: k1_base, k1_delta, k2, k_ff ---
+        raw = self.ode_param_decoder(z)              # (B, 4)
+        s = torch.sigmoid(raw)
         b = self.config.ode_param_bounds
-        k     = s[:, 0] * (b["k"][1]     - b["k"][0])     + b["k"][0]
-        alpha = s[:, 1] * (b["alpha"][1] - b["alpha"][0]) + b["alpha"][0]
-        beta  = s[:, 2] * (b["beta"][1]  - b["beta"][0])  + b["beta"][0]
+        k1_base  = s[:, 0] * (b["k1_base"][1]  - b["k1_base"][0])  + b["k1_base"][0]
+        k1_delta = s[:, 1] * (b["k1_delta"][1] - b["k1_delta"][0]) + b["k1_delta"][0]
+        k2       = s[:, 2] * (b["k2"][1]       - b["k2"][0])       + b["k2"][0]
+        k_ff     = s[:, 3] * (b["k_ff"][1]     - b["k_ff"][0])     + b["k_ff"][0]
 
         met0 = batch["met_context"][:, -1]
-        hr = batch["heart_rate"]
-        return _solve_ode_euler(met0, hr, k, alpha, beta, self.config.ode_step_size)
+        return _solve_2state_euler(
+            met0, hr, target, k1_base, k1_delta, k2, k_ff,
+            self.config.ode_step_size)
 
     def embedding_l2_loss(self):
         return (self.subject_embedding.weight ** 2).sum() * 0.5
 
 
-def _solve_ode_euler(met0, hr, k, alpha, beta, step_size=0.5):
+def _solve_2state_euler(met0, hr, target, k1_base, k1_delta, k2, k_ff,
+                        step_size=0.5):
     """
-    用欧拉法求解 dMET/dt = k * (α·HR(t) + β - MET)。
-    不依赖 torchdiffeq，纯 PyTorch 欧拉法。
-    
-    met0: (B,)
-    hr:   (B, T)
-    k, alpha, beta: (B,)
+    欧拉法求解两状态 ODE + PD 前馈:
+
+      dMET/dt = k₁(|dHR/dt|) · (D - MET) + k_ff · d(target)/dt
+      dD/dt   = k₂ · (target(HR) - D)
+      MET(0)=D(0)=met0
+
+    met0:   (B,)
+    hr:     (B, T)  标准化 HR
+    target: (B, T)  MLP(HR) 稳态目标
+    k1_base, k1_delta, k2, k_ff: (B,)
     """
     B, T = hr.shape
     device = hr.device
-    # 归一化时间网格，每步 dt = 1/(T-1)
     n_sub = max(1, int(1.0 / step_size))
     dt_sub = 1.0 / ((T - 1) * n_sub)
 
-    met = met0  # (B,)
+    met = met0.clone()
+    dmd = met0.clone()
     preds = [met.clone()]
 
     for t in range(T - 1):
-        hr_now = hr[:, t]           # (B,)
-        target = alpha * hr_now + beta  # (B,)
+        hr_now = hr[:, t]
+        hr_next = hr[:, t + 1]
+        tgt_now = target[:, t]
+        tgt_next = target[:, t + 1]
+
+        # 自适应 k1
+        dhr = (hr_next - hr_now).abs()
+        k1 = k1_base + k1_delta * dhr
+
+        # 前馈: d(target)/dt 近似
+        dtarget_dt = (tgt_next - tgt_now) / dt_sub  # rough per-substep
+
         for _ in range(n_sub):
-            dmet = k * (target - met)
+            dmet = k1 * (dmd - met) + k_ff * dtarget_dt
+            ddmd = k2 * (tgt_now - dmd)
             met = met + dt_sub * dmet
+            dmd = dmd + dt_sub * ddmd
         preds.append(met.clone())
 
     return torch.stack(preds, dim=1)  # (B, T)
