@@ -21,7 +21,9 @@ BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
 from dataloader import hr2met_collate_fn
-from hr2met_model import HR2METModel, HR2METModelConfig
+from hr2met_model import HR2METModel, HR2METODEModel, HR2METModelConfig
+
+MODEL_VERSION = "v2"  # "v1" 或 "v2", 切换版本只需改这里
 
 OUT_DIR = BASE_DIR / "data" / "processed"
 MODEL_DIR = BASE_DIR / "models"
@@ -123,7 +125,11 @@ def main():
     model_config = HR2METModelConfig(
         chunk_size=ds_cfg.chunk_size,
         context_size=ds_cfg.context_size)
-    model = HR2METModel(model_config).to(device)
+    if MODEL_VERSION == "v1":
+        model = HR2METModel(model_config).to(device)
+    else:
+        model = HR2METODEModel(model_config).to(device)
+    print(f"  版本: {MODEL_VERSION}")
     n_params = sum(p.numel() for p in model.parameters())
     print(f"  参数量: {n_params:,}")
     
@@ -136,7 +142,9 @@ def main():
                 for k, v in batch.items()}
     
     best_val_loss = float("inf")
-    n_epochs = 200
+    patience_counter = 0
+    patience_limit = 15                # 连续 15 epoch 不降就停
+    n_epochs = 50
     
     print("\n开始训练...")
     print(f"{'Epoch':>5s}  {'Train Loss':>12s}  {'Train RMSE':>12s}  "
@@ -158,11 +166,18 @@ def main():
         
         if val_loss < best_val_loss:
             best_val_loss = val_loss
-            torch.save(model.state_dict(), MODEL_DIR / "hr2met_v1_best.pt")
+            patience_counter = 0
+            torch.save(model.state_dict(), MODEL_DIR / f"hr2met_{MODEL_VERSION}_best.pt")
+        else:
+            patience_counter += 1
+        
+        if patience_counter >= patience_limit:
+            print(f"\n  Early stopping at epoch {epoch} (val loss 不再下降)")
+            break
     
     # 最终测试
     print("\n加载最佳模型，测试集评估...")
-    model.load_state_dict(torch.load(MODEL_DIR / "hr2met_v1_best.pt"))
+    model.load_state_dict(torch.load(MODEL_DIR / f"hr2met_{MODEL_VERSION}_best.pt"))
     test_loader_dev = test_loader
     test_loss, test_mse, test_rmse = eval_epoch(model, test_loader, ns, device)
     print(f"\n  Test Loss: {test_loss:.4f}  |  Test RMSE: {test_rmse:.2f} MET")
