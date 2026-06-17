@@ -29,15 +29,15 @@ class HR2METModelConfig:
     context_size: int                # 校准段长度
 
     # embedding
-    embedding_dim: int = 32
+    embedding_dim: int = 64            # 32→64 加宽潜在空间
     n_subjects: int = 855
 
-    # encoder channels (CNN 通道，长度可变由 CNN 自动处理)
-    calib_encoder_channels: tuple = (2, 64, 128, 256)   # HR+MET 双通道 → CausalCNN
-    hr_encoder_channels: tuple = (1, 64, 128, 256)      # HR 单通道 → CausalCNN
+    # encoder channels (加深 CNN)
+    calib_encoder_channels: tuple = (2, 64, 128, 256, 512)   # 加一层
+    hr_encoder_channels: tuple = (1, 64, 128, 256, 512)      # 加一层
 
     # decoder
-    decoder_layers: tuple = (128, 64)  # z → MET
+    decoder_layers: tuple = (256, 128, 64)  # 加深解码器
 
     # regularization
     embedding_l2: float = 0.01

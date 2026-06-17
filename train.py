@@ -136,7 +136,7 @@ def main():
                 for k, v in batch.items()}
     
     best_val_loss = float("inf")
-    n_epochs = 150
+    n_epochs = 200
     
     print("\n开始训练...")
     print(f"{'Epoch':>5s}  {'Train Loss':>12s}  {'Train RMSE':>12s}  "
