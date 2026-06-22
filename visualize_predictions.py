@@ -5,7 +5,7 @@ V2 ODE 模型：整段 HR+MET 全轨迹预测可视化
 (warm_up + ramp_up + drop_off) 的 HR、真实 MET、V2 预测 MET。
 
 用法:
-  /home/ljp/miniconda3/envs/apple-model/bin/python visualize_v2_predictions.py
+  /home/ljp/miniconda3/envs/apple-model/bin/python visualize_predictions.py
 """
 
 import pickle, sys

@@ -4,7 +4,7 @@ Step 3.3: HR2MET v1 训练脚本
 加载 dataloader.py 处理好的 dataset.pt，训练 Encoder-Decoder 模型。
 
 用法:
-  /home/ljp/miniconda3/envs/apple-model/bin/python train.py
+  python train_model.py
 """
 
 import os, sys, json, pickle, time
@@ -20,7 +20,7 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
-from dataloader import hr2met_collate_fn
+from build_dataset import hr2met_collate_fn
 from hr2met_model import HR2METModel, HR2METODEModel, HR2METModelConfig
 
 MODEL_VERSION = "v2"  # "v1" 或 "v2", 切换版本只需改这里

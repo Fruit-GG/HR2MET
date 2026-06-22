@@ -14,7 +14,7 @@ Step 3: 数据处理 — 校准上下文 + 四种场景 + Subject Embedding
     D: 外部用户 + 无校准 (10%)  — 仅 static
 
 用法:
-  /home/ljp/miniconda3/envs/apple-model/bin/python step3_data.py
+  python build_dataset.py
 """
 
 import os, sys, json, pickle
@@ -29,10 +29,9 @@ from pathlib import Path
 
 # ---- 路径 ----
 BASE_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(BASE_DIR / "data_exploration"))
-from data_loader import load_treadmill_dataset
-
-PKL_PATH = BASE_DIR / "data_exploration" / "clean_data" / "treadmill_dataset.pkl"
+EXTRA_DIR = BASE_DIR / "extra_data"
+TREADMILL_DIR = EXTRA_DIR / "Treadmill"
+PKL_PATH = BASE_DIR / "data" / "clean_data" / "treadmill_dataset.pkl"
 OUT_DIR  = BASE_DIR / "data" / "processed"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -40,6 +39,87 @@ RANDOM_SEED = 42
 
 # 四种场景的采样比例 (A/B/C/D)
 SCENE_WEIGHTS = [0.50, 0.20, 0.20, 0.10]
+
+
+# ============================================================
+# 0. Treadmill 原始数据 → pkl (内联自 data_exploration/data_loader.py)
+# ============================================================
+def _data_clean(df):
+    """清洗单次测试: 去掉 HR 缺失 / <30 / >230 的行。"""
+    n_before = len(df)
+    df = df.dropna(subset=["HR"])
+    df = df[(df["HR"] >= 30) & (df["HR"] <= 230)]
+    if len(df) == 0:
+        raise ValueError("清洗后无有效数据")
+    return df
+
+
+def _speed_to_met(speed_array):
+    """Speed (km/h) → MET 线性插值 (跑步机校准表)。"""
+    sk = np.array([0.0,6.6,7.3,8.2,9.1,9.9,10.8,11.3,12.1,12.9,13.8,14.5,16.1,17.7,19.3,20.9,22.5])
+    mk = np.array([1.0,6.5,7.8,8.5,9.0,9.3,10.5,11.0,11.8,12.0,12.5,13.0,14.8,16.8,18.5,19.8,23.0])
+    return np.interp(np.asarray(speed_array, dtype=np.float64), sk, mk)
+
+
+def _segment_speed_phases(speeds):
+    """按 Speed 划分 warm_up / ramp_up / drop_off。返回 (warmup_end, peak_idx)。"""
+    n_bl = min(30, len(speeds))
+    baseline = float(np.median(speeds[:n_bl]))
+    w_end = next((i for i, s in enumerate(speeds) if s > baseline * 1.3), n_bl)
+    peak = int(np.argmax(speeds))
+    if w_end >= peak:
+        w_end = max(30, len(speeds) // 10)
+    if peak <= w_end:
+        peak = len(speeds) - 1
+    return w_end, peak
+
+
+def build_treadmill_dataset(save_path=None):
+    """遍历所有 ID_test，生成 list-of-dicts，保存为 pkl。"""
+    if save_path is None:
+        save_path = str(PKL_PATH)
+    subj_raw = pd.read_csv(TREADMILL_DIR / "subject-info.csv")
+    meas = pd.read_csv(TREADMILL_DIR / "test_measure.csv")
+    all_ids = meas["ID_test"].unique()
+    dataset = []
+    for i, id_test in enumerate(all_ids):
+        try:
+            df = meas[meas["ID_test"] == id_test].copy()
+            if df.empty:
+                continue
+            df = _data_clean(df).reset_index(drop=True)
+            id_val = df["ID"].iloc[0]
+            sr = subj_raw[subj_raw["ID"] == id_val].iloc[0]
+            speeds = df["Speed"].values.astype(np.float64)
+            met_all = _speed_to_met(speeds)
+            hr_all = df["HR"].values.astype(np.float64)
+            t_all = df["time"].values.astype(np.float64)
+            w_end, peak = _segment_speed_phases(speeds)
+            def _ph(i0, i1):
+                return {"timestamps": t_all[i0:i1], "MET": met_all[i0:i1], "HR": hr_all[i0:i1]}
+            dataset.append({
+                "id_test": id_test, "id": int(id_val),
+                "subject_info": {"Sex": int(sr["Sex"]), "Age": float(sr["Age"]),
+                                 "BMI": float(sr["Weight"] / ((sr["Height"] / 100) ** 2))},
+                "measures": {"warm_up": _ph(0, w_end), "ramp_up": _ph(w_end, peak),
+                             "drop_off": _ph(peak, len(df))},
+            })
+        except Exception as e:
+            print(f"跳过 {id_test}: {e}")
+        if (i + 1) % 100 == 0:
+            print(f"  已处理 {i+1}/{len(all_ids)}...")
+    Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+    with open(save_path, "wb") as f:
+        pickle.dump(dataset, f, protocol=pickle.HIGHEST_PROTOCOL)
+    print(f"✅ 保存: {save_path} ({len(dataset)} 测试段)")
+    return dataset
+
+
+def load_treadmill_dataset(pkl_path=None):
+    """加载预构建的 treadmill pkl。"""
+    path = pkl_path or str(PKL_PATH)
+    with open(path, "rb") as f:
+        return pickle.load(f)
 
 
 # ============================================================
@@ -344,6 +424,10 @@ def main():
     print("=" * 60)
     print("  Step 3: 数据处理 (Calibration + 4 Scenes)")
     print("=" * 60)
+    
+    print("\n构建 treadmill 数据集...")
+    if not PKL_PATH.exists():
+        build_treadmill_dataset(str(PKL_PATH))
 
     print(f"\n加载 {PKL_PATH}...")
     dataset = load_treadmill_dataset(str(PKL_PATH))

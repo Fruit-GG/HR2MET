@@ -1,129 +1,194 @@
-# HR2MET 施工进度
+# 施工进度
 
-> 项目：神经 ODE 模型从 HR 波形推断 MET
-> 仓库：https://github.com/Fruit-GG/HR2MET.git
-> 最后更新：2026-06-17
+> 项目：L_model 动力学反演自主神经指标 vs HRV 对比
+> 闭环验证：L_model → MET（即 HR2MET）
+> 最后更新：2026-06-22
 
 ---
 
 ## 总体进度
 
 ```
-█████████████░░░░░░░  65%  整体进度
+████████░░░░░░░░░░░░  40%  (核心工作 L_model 待启动)
 ```
 
 | 阶段 | 状态 | 完成日期 |
 |------|------|----------|
 | Step 0：环境搭建 & 数据探索 | 🟢 已完成 | 2026-06-15 |
-| Step 1：数据准备 + 标签构建 | 🟢 已完成 | 2026-06-15 |
+| Step 1：数据准备 + pkl 构建 | 🟢 已完成 | 2026-06-22 |
 | Step 2：HR↔MET 相关性 & 分层分析 | 🟢 已完成 | 2026-06-16 |
-| Step 3：模型实现 + 训练流水线 | � 已完成 | 2026-06-17 |
-| Step 4：消融实验 + 基准对比 | ⚪ 未开始 | — |
-| Step 5：外部验证（PAMAP2 + PPG） | ⚪ 未开始 | — |
-| Step 6：全面评估 + 可视化 + 报告 | ⚪ 未开始 | — |
+| Step 3：HR2MET V1 baseline | 🟢 已完成 | 2026-06-17 |
+| **Step 4：L_model PyTorch 实现** | ⚪ 未开始 | — |
+| **Step 5：Phase 1 — HeartCycle 静息标定** | ⚪ 未开始 | — |
+| **Step 6：Phase 2 — Treadmill 逆推 + Ns/Np vs HRV** | ⚪ 未开始 | — |
+| Step 7：外部验证 + 医院 Holter 展望 | ⚪ 未开始 | — |
+| Step 8：论文图表 + 报告 | ⚪ 未开始 | — |
 
 ---
 
 ## Step 0：环境搭建 & 数据探索 ✅
 
-- [x] GitHub 仓库初始化 & .gitignore 配置
-- [x] README.md 项目介绍
-- [x] data_loader.py 模块化数据加载
-- [x] explore_datasets.py / visualize_datasets.py
-- [x] Treadmill 数据质量检查
-- [x] PPG_FieldStudy 通道映射修正
-- [x] PAMAP2 结构理解
+- [x] GitHub 仓库初始化
+- [x] data_loader.py 四数据源加载 (Treadmill + PPG + PAMAP2 + HeartCycle)
+- [x] HeartCycle 数据探索 + 信号可用性评估 (BP/SVR = -1)
+- [x] visualize_heartcycle.py (--stats / --list / --file)
 
-## Step 1：数据准备 + 标签构建 ✅
+## Step 1：数据准备 + pkl 构建 ✅
 
-- [x] Speed2MET() 线性插值
-- [x] data_clean() 清洗
-- [x] build_treadmill_dataset() + 三阶段分割
-- [x] load_treadmill_dataset() from pkl
+- [x] treadmill_dataset.pkl (992 records, 三阶段)
+- [x] heartcycle_dataset.pkl (212 records, MET=1.0, 逐拍 HR/CO/SV)
+- [x] external_dataset.pkl (PAMAP2 + PPG)
 
-## Step 2：HR↔MET 相关性 & 分层分析 ✅
+## Step 2：HR↔MET 相关性 ✅
 
-分析脚本: step2_hr_met_analysis.py | 报告: Step2_分析报告.md
+- [x] 三阶段分析 → ramp_up 用于训练 (R²=0.61)
+- [x] ANCOVA → Age/BMI/Sex 必须入模
+- [x] HR 滞后 MET ~32s
+- [x] 报告: Step2_分析报告.md
 
-- [x] 3.1 单测试段三阶段可视化
-- [x] 3.2 分阶段全局相关性 (ramp_up R2=0.52)
-- [x] 3.3 分层斜率 + ANCOVA (BMI/Age/Sex 全部 p0)
-- [x] 3.4 阶段特异性个体差异 (基线HR/个人斜率/恢复速度)
-- [x] 3.5 线性vs二次vs三次 + 95% CI/PI (二次最优 R2=0.606)
-- [x] 3.6 高MET人群画像 + BMIxAge交叉分组
+## Step 3：HR2MET V1 baseline ✅
 
-## Step 3：模型实现 + 训练流水线 🟡
+- [x] V1 Encoder-Decoder: Test RMSE 1.18 MET (1.77M params)
+- [x] V2 ODE 迭代 (一阶/两状态/前馈) → V1 更优
+- [x] 四种推理场景 (A/B/C/D)
+- [x] 保留为纯数据 baseline
 
-### 3.1 基础数据处理 ✅
-- [x] 从 treadmill_dataset.pkl 构建 DataFrame (参照 WorkoutDataset 模式)
-- [x] 1Hz 插值 + 按 ID 70/15/15 划分 + z-score 标准化
-- [x] HR2METDataset: chunk_size=30, stride=5 (参照 ode/data.py)
-- [x] hr2met_collate_fn + make_dataloaders
-- [x] 输出 78K train / 18K val / 17K test chunks
+---
 
-### 3.2 校准数据 + 四种场景构造 ✅
-- [x] 每个 workout 随机采样校准段 + 重叠补零 + 跨越检测
-- [x] 四种场景样本生成 (A/B/C/D) + 场景比例采样
-- [x] subject_idx 映射 (0~854 有效, -1 外部)
-- [x] collate_fn 支持 context + scene + subject_idx 字段
-- [x] 输出 312K train / 72K val / 67K test samples
+## Step 4：L_model PyTorch 实现 ⚪
 
-### 3.3 模型实现 (v1: Encoder-Decoder) ✅
-- [x] CalibrationEncoder (CausalCNN, chunk_size×2→32)
-- [x] HRTargetEncoder (CausalCNN, chunk_size→32)
-- [x] SubjectEmbedding (nn.Embedding, 855→32)
-- [x] StaticEncoder (DenseNN, 3→32)
-- [x] MET Decoder (DenseNN, 32→128→64→chunk_size)
-- [x] 训练循环 (MSE + Embedding L2 reg, early stopping patience=15)
-- [x] **Test RMSE: 1.18 MET** (1.77M params)
+> **目标**：将 `L_model_项目总结.md` 中的方程转为可微分 PyTorch 模型。
+> **文件**：`models/l_model.py`
 
-### 3.4 模型实现 (v2: 神经 ODE) ✅
-- [x] ODE: dMET/dt = k·(α·HR(t) + β - MET(t)), MET(0)=met_context[-1]
-- [x] ODE 参数解码器: z → Linear→Softplus→Linear(3) → sigmoid→output_bounds
-- [x] 欧拉法 solver (纯 PyTorch, 无 torchdiffeq 依赖), step_size=0.5
-- [x] output_bounds: k∈[0,10], α∈[0,0.15], β∈[-10,5]
-- [x] **Test RMSE: 3.56 MET** (1.66M params) — ODE 形式过简, V1 更优
-- [x] v1 vs v2 性能对比 ✅ 已完成, V1 胜出
+### 4.1 目录结构 ⚪
 
-### 3.5 PAMAP2 + PPG 数据适配
-- [ ] PAMAP2: .dat -> HR + 活动标签 -> MET
-- [ ] PPG_FieldStudy: .h5 -> HR + 活动标签 -> MET
-- [ ] 统一输入格式
+```
+models/
+├── __init__.py
+├── l_model.py          # L_model 四模块 ODE 系统 (NEW)
+└── hr2met.py           # HR2MET V1 (从 hr2met_model.py 迁移)
+trainers/
+├── __init__.py
+├── base_trainer.py     # 共享基类
+└── l_model_trainer.py  # L_model 训练器
+visualize/
+├── __init__.py
+├── plot_training.py    # loss 曲线, 预测 vs 真实
+└── plot_comparison.py  # Ns/Np vs HRV 对比 (核心图)
+```
 
-### 3.6 训练配置
-| 超参 | 默认值 |
-|------|--------|
-| chunk_size | 180s |
-| context_size | 180s |
-| batch_size | 128 |
-| lr | 1e-3 |
-| embedding_dim | 32 |
-| calib_encoder_channels | 2,64,128,256 |
-| hr_encoder_channels | 1,64,128,256 |
-| decoder_layers | 128,64 |
-| lambda_emb | 0.01 |
-| gradient_clip | 5.0 |
+### 4.2 bp 模块（简化版）⚪
 
-## Step 4：消融实验 + 基准对比 ⚪
+- [ ] 设 $u_{bp}=0$（无 BP 信号，去掉压力反射闭环）
+- [ ] 或保留为占位模块，后续有 BP 数据时再激活
 
-- [ ] 二次回归基线
-- [ ] MLP 静态基线
-- [ ] TCN 时序基线
-- [ ] Encoder-Decoder + Embedding (完整)
-- [ ] 消融: 去掉Embedding / 去掉Encoder / 仅MLP
+### 4.3 sv 模块 ⚪
 
-## Step 5：外部验证 ⚪
+- [ ] $R_f$ ODE：$dR_f/dt = (1-R_f)/\tau_{rec} - \xi \cdot S_{act} \cdot (HR/HR_0)^m \cdot R_f$
+- [ ] $SV = SV_0 \cdot R_f \cdot (1 + k_{con,s} \cdot N_s)$
+- [ ] $CO = HR \cdot SV / 1000$
 
-- [ ] PAMAP2 zero-shot 评估
-- [ ] PPG_FieldStudy zero-shot 评估
-- [ ] 分活动类型误差
+### 4.4 met 模块 ⚪
 
-## Step 6：全面评估 + 报告 ⚪
+- [ ] $c = CO/CO_0$, $E = E_{min} + (E_{max}-E_{min})\sigma(k_E(c-1))$
+- [ ] $D = D_0 \cdot k_{activity}$, $\Delta E = E - D$
+- [ ] 静息下 $\Delta E \approx 0$ → $E_{min}$ 和 $D_0$ 需协调
 
-- [ ] 分阶段误差表
-- [ ] Bland-Altman 图
-- [ ] Embedding t-SNE
-- [ ] 好/坏案例轨迹图
+### 4.5 neuro 模块（核心）⚪
+
+- [ ] $N_{s,tar} = N_{s,0} - k_{s,\Delta E} \cdot \Delta E$
+- [ ] $N_{p,tar} = N_{p,0} + k_{p,\Delta E} \cdot \Delta E$
+- [ ] $dN_s/dt = (N_{s,tar}-N_s)/\tau_s$, $dN_p/dt = (N_{p,tar}-N_p)/\tau_p$
+- [ ] $HR = HR_0 \cdot (1 + k_{hr,s}N_s - k_{hr,p}N_p)$
+- [ ] ODE solver: 欧拉法 (纯 PyTorch, 无外部依赖)
+
+### 4.6 可学习参数汇总 ⚪
+
+| 参数 | 归属 | 个数 | 个体化? |
+|------|------|:---:|:-----:|
+| $SV_0, HR_0, CO_0$ | sv baseline | 3 | ✅ 每受试者 |
+| $\tau_{rec}, \xi, m$ | sv dynamics | 3 | 共享 |
+| $E_{min}, D_0$ | met baseline | 2 | 共享 |
+| $N_{s,0}, N_{p,0}$ | neuro baseline | 2 | ✅ 每受试者 |
+| $\tau_s, \tau_p$ | neuro dynamics | 2 | 共享 |
+| $k_{s,\Delta E}, k_{p,\Delta E}$ | neuro gain | 2 | 共享 |
+| $k_{hr,s}, k_{hr,p}$ | neuro→HR | 2 | 共享 |
+| **合计** | | **16** | 5 个体化 + 11 共享 |
+
+---
+
+## Step 5：Phase 1 — HeartCycle 静息标定 ⚪
+
+### 5.1 数据 ⚪
+- [ ] Beat-level DataLoader：逐拍 HR/CO/SV，按 subject 分组
+- [ ] 17 人，留一法交叉验证或 80/20 划分
+
+### 5.2 目标函数 ⚪
+- [ ] $\mathcal{L} = \lambda_{CO}\text{MSE}(CO) + \lambda_{SV}\text{MSE}(SV) + \lambda_{HR}\text{MSE}(HR) + \lambda_{reg}\|\theta\|^2$
+- [ ] 前向模式：activity≡0 → L_model 模拟 → 对比观测
+
+### 5.3 验证 ⚪
+- [ ] 逐拍 CO/SV/HR 预测精度
+- [ ] 个体化参数分布 (Age/BMI/Sex 相关性)
+- [ ] $N_s, N_p$ 静息态轨迹 (应接近基线 $N_{s,0}, N_{p,0}$)
+
+### 5.4 输出 ⚪
+- [ ] 17 人个体化参数表
+- [ ] 标定好的 L_model checkpoint → Phase 2 使用
+
+---
+
+## Step 6：Phase 2 — Treadmill 逆推 + Ns/Np vs HRV ⚪
+
+> **这是论文的核心实验。**
+
+### 6.1 数据 ⚪
+- [ ] Treadmill 测试段 (992 段，选择 ramp_up + drop_off 完整的)
+- [ ] 1Hz HR + Speed→MET 金标准
+
+### 6.2 L_model 逆向求解 ⚪
+- [ ] 输入：HR(t) 观测 + L_model 参数 Θ（来自 Phase 1）
+- [ ] 优化：$k_{activity}(t)$ 使得 $HR_{pred}(t) \approx HR_{obs}(t)$
+- [ ] 输出：$N_s(t), N_p(t), MET(t)$ 连续轨迹
+- [ ] 方法：梯度下降优化 activity 序列，或神经网络参数化 activity(t)
+
+### 6.3 HRV 计算 ⚪
+- [ ] 从 RR 间期计算逐拍 HRV（或从 ECG 提取）
+- [ ] 滑动窗口 (30s, stride=5s): SDNN, RMSSD, LF/HF, HF power
+- [ ] ⚠️ Treadmill 数据为 1Hz HR，无原始 ECG → 需从 HR 反推近似 RR（HR→RR=60/HR），或接受分辨率限制
+
+### 6.4 Ns/Np vs HRV 对比分析 ⚪
+
+- [ ] **ramp_up 阶段**：
+  - $N_s$ 单调上升？$N_p$ 单调下降？
+  - LF/HF 是否因呼吸抑制而无趋势？
+  - 量化：$N_s$ 上升斜率 vs LF/HF 变化量的跨受试者相关性
+- [ ] **drop_off 阶段**：
+  - $N_p$ 恢复速度 vs HR recovery (1min HR drop) 相关性
+  - RMSSD 在恢复期能否捕捉迷走再激活？与 $N_p$ 对比
+- [ ] **跨受试者**：
+  - $N_s/N_p$ baseline 与 Age/BMI/Sex 的关系
+  - 个体化参数与 HRV baseline 的相关性
+
+### 6.5 HR2MET 闭环验证 ⚪
+- [ ] L_model 输出的 MET(t) vs Speed→MET 金标准
+- [ ] 分阶段 RMSE（不作为主要评估，仅作为"模型正确性"的佐证）
+- [ ] 对比 V1 baseline RMSE 1.18（预期 L_model MET 精度不如 V1，但方向正确即可）
+
+---
+
+## Step 7：外部验证 + 医院 Holter 展望 ⚪
+
+- [ ] PAMAP2 + PPG 上 Ns/Np 逆推
+- [ ] 分活动类型对比 Ns/Np vs HRV
+- [ ] 医院 24h Holter 数据接入预研
+
+## Step 8：论文图表 + 报告 ⚪
+
+- [ ] **核心图 1**: 单受试者 ramp_up+drop_off 的 Ns/Np 轨迹 + HRV 轨迹对比
+- [ ] **核心图 2**: Np recovery vs HR recovery 散点图 (跨受试者)
+- [ ] **核心图 3**: Ns/Np vs LF/HF 在运动阶段的对比 (boxplot / Bland-Altman)
+- [ ] 个体化参数 t-SNE
 - [ ] 最终报告
 
 ---
@@ -132,7 +197,11 @@
 
 | 决策 | 选择 | 原因 |
 |------|------|------|
-| 模型路线 | Encoder-Decoder + Embedding | 可解释 + 个体化 |
-| 基准 | TCN + 二次回归 | Babakhani 2025 |
-| 窗口 | 30s | CCF tau*=32s |
-| 划分 | 按ID (非按行) | 防数据泄露 |
+| **核心模型** | L_model 四模块 ODE | 直接输出 Ns/Np + MET，统一框架 |
+| **HR2MET 定位** | L_model 的闭环验证 | MET 精度不重要，方向正确即可 |
+| **V1 角色** | 纯数据 baseline | 量化"不依赖动力学能达到什么精度" |
+| **HeartCycle** | 静息标定集 | 唯一有 CO/SV 金标准的数据 |
+| **Treadmill** | 运动验证集 | Ns/Np vs HRV 对比的主战场 |
+| **bp 模块** | 简化 ($u_{bp}=0$) | 无 BP 信号，接受限制 |
+| **论文核心** | Ns/Np vs HRV @ 运动恢复期 | 动力学指标在 HRV 失效场景下的优势 |
+| **逆向求解** | 优化 activity(t) 匹配 HR(t) | 非端到端训练，而是模型标定后的逆向推断 |

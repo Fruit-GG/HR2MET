@@ -855,8 +855,512 @@ def load_pamap2_subject(subject_id, directory="Protocol"):
 
 
 # ============================================================
-# 辅助：打印数据概览
+# 4. HeartCycle 数据集加载 (ICG + ECG, 静息态, 17 名健康受试者)
 # ============================================================
+# ID 体系:
+#   CHCXX  = subject_id (人口学 key), 如 CHC07
+#   CHXX   = 文件名前缀 (与 CHCXX 一一对应), 如 CH07 ↔ CHC07
+#   CHXX_<session>_s<NNNNNNN>.h5 = 单次短记录 (≈9 心拍, ≈8s ECG, 非传统 workout)
+#
+# 可用信号 (@200Hz, 每个 .h5 约 7-13 个 hemodynamic 采样点):
+#   HR (R-peaks _032 → RR → bpm)
+#   CO (_005 DC, L/min)
+#   SV (_022 VE, mL 或 CO/HR×1000)
+#   ECG raw (_030, mV)
+#   Load (_003, W) — 全部为 0 (静息态)
+#
+# ⚠️ 不可用信号 (全部 = -1 占位符):
+#   SBP (_014), DBP (_012), MAP (_013), SVR (_019)
+
+HEARTCYCLE_DIR = os.path.join(EXTRA_DATA, "heartcycle", "1.0.0")
+HEARTCYCLE_SESSIONS = ["59146237", "59146238", "59146239"]
+
+
+def _parse_heartcycle_demographics():
+    """从所有 session 的 SubjectMetadata.md 解析 Age/BMI/Sex。
+    
+    Returns
+    -------
+    dict[str, dict]
+        {subject_id: {"Age": float, "BMI": float, "Sex": int (0=F,1=M)}}
+    """
+    demos = {}
+    for session in HEARTCYCLE_SESSIONS:
+        md = os.path.join(HEARTCYCLE_DIR, session, f"{session}_SubjectMetadata.md")
+        if not os.path.exists(md):
+            continue
+        with open(md) as f:
+            text = f.read()
+        in_table = False
+        for line in text.split("\n"):
+            if "Subject ID" in line:
+                in_table = True
+                continue
+            if in_table and line.strip().startswith("|") and "CHC" in line:
+                parts = [p.strip() for p in line.split("|") if p.strip()]
+                if len(parts) >= 6:
+                    try:
+                        demos[parts[0]] = {
+                            "Age": float(parts[1]),
+                            "BMI": float(parts[5]),
+                            "Sex": 0 if parts[2].upper() == "F" else 1}
+                    except ValueError:
+                        pass
+    return demos
+
+
+_heartcycle_demos_cache = None
+
+
+def list_heartcycle_subjects():
+    """列出所有 HeartCycle 受试者 ID (CHC01~CHC17)。"""
+    global _heartcycle_demos_cache
+    if _heartcycle_demos_cache is None:
+        _heartcycle_demos_cache = _parse_heartcycle_demographics()
+    return sorted(_heartcycle_demos_cache.keys())
+
+
+def list_heartcycle_files(subject_id=None):
+    """列出 HeartCycle .h5 文件。
+    
+    Parameters
+    ----------
+    subject_id : str or None
+        如 'CHC07'。为 None 时列出全部 212 个文件。
+    
+    Returns
+    -------
+    list[dict]
+        [{subject_id, session, filename, filepath}, ...]
+    """
+    global _heartcycle_demos_cache
+    if _heartcycle_demos_cache is None:
+        _heartcycle_demos_cache = _parse_heartcycle_demographics()
+    
+    # subject_id → file prefix 映射: CHC07 → CH07
+    target_prefix = None
+    if subject_id is not None:
+        if subject_id not in _heartcycle_demos_cache:
+            raise ValueError(f"未知受试者: {subject_id}")
+        parts = subject_id[3:]
+        target_prefix = f"CH{int(parts):02d}" if parts.isdigit() else f"CH{parts}"
+    
+    files = []
+    for session in HEARTCYCLE_SESSIONS:
+        md = os.path.join(HEARTCYCLE_DIR, session, "measure")
+        if not os.path.isdir(md):
+            continue
+        for fn in sorted(os.listdir(md)):
+            if not fn.endswith(".h5"):
+                continue
+            if target_prefix is not None and not fn.startswith(target_prefix + "_"):
+                continue
+            fpath = os.path.join(md, fn)
+            # 反向映射: CH07 → CHC07
+            ch = fn.split("_")[0]
+            s_id = "CHC" + ch[2:]
+            files.append({
+                "subject_id": s_id,
+                "session": session,
+                "filename": fn,
+                "filepath": fpath,
+            })
+    return files
+
+
+def load_heartcycle_file(filepath):
+    """加载单个 .h5 文件，提取所有可用信号。
+    
+    HeartCycle 数据格式说明:
+      - R-peak 位置 (_032 data) 单位为 秒，不是 ms
+      - 血流动力学参数的 "time" 数组是拍序号 (1,2,3,...)，不是真实时间
+      - ECG (_030) 采样率固定为 200 Hz (Niccomo 设备规格)
+      - _007 (FC/HR) 是设备直接给出的逐拍 HR，与 _032→RR→HR 一致
+    
+    Returns
+    -------
+    dict
+        {
+            "filename": str,
+            "hr": np.ndarray (N_beats-1,)  — HR from R-peak intervals (bpm)
+            "co": np.ndarray (N_hemo,)      — Cardiac Output (L/min)
+            "sv": np.ndarray (N_hemo,)      — Stroke Volume (mL), from _022
+            "ecg": np.ndarray (N_ecg,)      — raw ECG (mV)
+            "ecg_fs": float                 — ECG sampling rate = 200 Hz
+            "n_beats": int                  — number of HR samples (RR intervals)
+            "duration_s": float             — ECG duration in seconds
+            "load": np.ndarray              — Load (W), always 0
+            "has_valid_bp": bool            — always False (BP = -1)
+        }
+    """
+    with h5py.File(filepath, "r") as f:
+        mv = f["measure"]["value"]
+        result = {"filename": os.path.basename(filepath), "has_valid_bp": False}
+        
+        # HR from R-peak timestamps (_032) — data is in SECONDS
+        if "_032" in mv:
+            rp_sec = mv["_032"]["value"]["data"]["value"][:].flatten().astype(np.float64)
+            rr_sec = np.diff(rp_sec)  # RR interval in seconds
+            # HR = 60 / RR(s), clip between 20-200 bpm (RR 0.3-3.0 s)
+            result["hr"] = 60.0 / np.clip(rr_sec, 0.3, 3.0)
+            result["n_beats"] = len(result["hr"])
+        else:
+            result["hr"] = np.array([])
+            result["n_beats"] = 0
+        
+        # CO (_005 DC, L/min)
+        if "_005" in mv:
+            result["co"] = mv["_005"]["value"]["data"]["value"][:].flatten().astype(np.float64)
+        
+        # SV (_022 VE, mL) — 直接用设备给出的 SV
+        if "_022" in mv:
+            result["sv"] = mv["_022"]["value"]["data"]["value"][:].flatten().astype(np.float64)
+        
+        # Load (_003, W)
+        if "_003" in mv:
+            result["load"] = mv["_003"]["value"]["data"]["value"][:].flatten().astype(np.float64)
+        
+        # ECG raw (_030, mV) — Niccomo @ 200 Hz
+        if "_030" in mv:
+            ecg = mv["_030"]["value"]["data"]["value"][:].flatten().astype(np.float64)
+            result["ecg"] = ecg
+            result["ecg_fs"] = 200.0
+            result["duration_s"] = len(ecg) / 200.0
+    
+    return result
+
+
+def load_heartcycle_subject(subject_id):
+    """加载受试者所有文件，汇总 HR/CO/SV 逐拍序列 + 每条文件级信息。
+    
+    Parameters
+    ----------
+    subject_id : str
+        如 'CHC07'
+    
+    Returns
+    -------
+    dict
+        {
+            "subject_id": str,
+            "demographics": {"Age": float, "BMI": float, "Sex": int},
+            "hr": np.ndarray,        # 所有文件拼接的 HR
+            "co": np.ndarray,        # 所有文件拼接的 CO
+            "sv": np.ndarray,        # 所有文件拼接的 SV
+            "ecg": np.ndarray or None,  # 第一个文件的 ECG 波形
+            "n_files": int,
+            "n_beats": int,
+            "file_list": list[dict],    # 每条文件的元信息
+            "summary": str,
+        }
+    """
+    global _heartcycle_demos_cache
+    if _heartcycle_demos_cache is None:
+        _heartcycle_demos_cache = _parse_heartcycle_demographics()
+    if subject_id not in _heartcycle_demos_cache:
+        raise ValueError(f"未知受试者: {subject_id}")
+    
+    d = _heartcycle_demos_cache[subject_id]
+    file_metas = list_heartcycle_files(subject_id)
+    
+    all_hr, all_co, all_sv, first_ecg = [], [], [], None
+    file_details = []
+    
+    for meta in file_metas:
+        try:
+            r = load_heartcycle_file(meta["filepath"])
+            n_beats = r.get("n_beats", 0)
+            dur = r.get("duration_s", 0)
+            file_details.append({
+                "filename": meta["filename"],
+                "session": meta["session"],
+                "n_beats": n_beats,
+                "duration_s": dur,
+                "hr_median": float(np.median(r["hr"])) if n_beats > 0 else np.nan,
+                "co_median": float(np.median(r.get("co", []))) if "co" in r else np.nan,
+                "sv_median": float(np.median(r.get("sv", []))) if "sv" in r else np.nan,
+            })
+            if n_beats > 0:
+                all_hr.append(r["hr"])  # N-1 samples (RR intervals)
+                co_raw = r.get("co", np.array([]))
+                sv_raw = r.get("sv", np.array([]))
+                # 对齐: HR 有 N_beats-1 个, CO/SV 有 N_hemo 个 → 取 min 长度
+                n_align = min(len(r["hr"]), len(co_raw), len(sv_raw))
+                all_co.append(co_raw[:n_align] if len(co_raw) > 0 else np.full(n_beats, np.nan))
+                all_sv.append(sv_raw[:n_align] if len(sv_raw) > 0 else np.full(n_beats, np.nan))
+                if first_ecg is None and r.get("ecg") is not None:
+                    first_ecg = r["ecg"]
+        except Exception as e:
+            file_details.append({
+                "filename": meta["filename"], "session": meta["session"],
+                "error": str(e),
+            })
+    
+    n_files = len([fd for fd in file_details if "error" not in fd])
+    if n_files == 0:
+        raise ValueError(f"未找到 {subject_id} 的有效数据")
+    
+    hr = np.concatenate(all_hr) if all_hr else np.array([])
+    co = np.concatenate(all_co) if all_co else np.array([])
+    sv = np.concatenate(all_sv) if all_sv else np.array([])
+    
+    return {
+        "subject_id": subject_id,
+        "demographics": d,
+        "hr": hr, "co": co, "sv": sv,
+        "ecg": first_ecg,
+        "n_files": n_files,
+        "n_beats": len(hr),
+        "file_list": file_details,
+        "summary": (
+            f"HeartCycle {subject_id}: Age={d['Age']:.0f}, BMI={d['BMI']:.1f}, "
+            f"Sex={'F' if d['Sex']==0 else 'M'} | "
+            f"Files={n_files}, Beats={len(hr)} | "
+            f"HR [{np.nanmin(hr):.0f},{np.nanmax(hr):.0f}] bpm, "
+            f"CO [{np.nanmin(co):.1f},{np.nanmax(co):.1f}] L/min, "
+            f"SV [{np.nanmin(sv):.0f},{np.nanmax(sv):.0f}] mL"
+        ),
+    }
+
+
+def build_heartcycle_dataset(save_path=None):
+    """构建 HeartCycle 数据集 pkl，格式对齐 treadmill_dataset.pkl。
+    
+    每条记录结构:
+      {
+        "id_test": str,           # .h5 文件名 (如 CH07_59146237_s0000029.h5)
+        "id": int,                # 受试者整数编号 (1~17)
+        "subject_info": {
+            "Sex": int (0=F, 1=M),
+            "Age": float,
+            "BMI": float
+        },
+        "measures": {
+            "rest": {             # 静息态，仅一个阶段
+                "timestamps": np.ndarray,  # R-peak 位置 (秒)
+                "MET": np.ndarray,         # 全 1.0 (静息)
+                "HR": np.ndarray,          # HR from RR intervals (bpm)
+                "CO": np.ndarray,          # Cardiac Output (L/min), 可选
+                "SV": np.ndarray,          # Stroke Volume (mL), 可选
+            }
+        }
+      }
+    
+    Parameters
+    ----------
+    save_path : str or None
+        输出路径。默认为 data_exploration/clean_data/heartcycle_dataset.pkl
+    
+    Returns
+    -------
+    list[dict]
+    """
+    global _heartcycle_demos_cache
+    if _heartcycle_demos_cache is None:
+        _heartcycle_demos_cache = _parse_heartcycle_demographics()
+    
+    if save_path is None:
+        save_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "clean_data", "heartcycle_dataset.pkl")
+    
+    # 建立 subject_id → 整数 id 映射 (对齐 treadmill 风格)
+    all_subjects = sorted(_heartcycle_demos_cache.keys())  # CHC01..CHC17
+    subject_to_int = {s: i + 1 for i, s in enumerate(all_subjects)}
+    
+    all_files = list_heartcycle_files()  # 212 条
+    dataset = []
+    skipped = 0
+    
+    for fmeta in all_files:
+        try:
+            r = load_heartcycle_file(fmeta["filepath"])
+            if r.get("n_beats", 0) == 0:
+                skipped += 1
+                continue
+            
+            sid = fmeta["subject_id"]
+            d = _heartcycle_demos_cache[sid]
+            
+            # R-peak 时间戳 (秒) — 从 _032 获取
+            # 用 r["hr"] 的长度反推 R-peak 位置
+            # 实际上我们需要重新读取 R-peak 原始位置
+            import h5py
+            with h5py.File(fmeta["filepath"], "r") as f:
+                rp_sec = f["measure"]["value"]["_032"]["value"]["data"]["value"][:].flatten().astype(np.float64)
+            
+            n_hr = r["n_beats"]  # N-1 HR 值
+            # HR 对应 RR 间隔（两个 R-peak 之间），时间戳取 R-peak 中点或起点
+            # 对齐: timestamps[i] = 第 i 个 RR 区间的起点 R-peak
+            timestamps = rp_sec[:n_hr]  # 前 N-1 个 R-peak 作为 HR 时间戳
+            
+            # MET 全 1.0
+            met = np.full(n_hr, 1.0, dtype=np.float64)
+            
+            # CO/SV 对齐到 HR 长度
+            co_raw = r.get("co", np.array([]))
+            sv_raw = r.get("sv", np.array([]))
+            n_align = min(n_hr, len(co_raw), len(sv_raw))
+            
+            dataset.append({
+                "id_test": fmeta["filename"],
+                "id": subject_to_int[sid],
+                "subject_info": {
+                    "Sex": d["Sex"],
+                    "Age": d["Age"],
+                    "BMI": d["BMI"],
+                },
+                "measures": {
+                    "rest": {
+                        "timestamps": timestamps[:n_align],
+                        "MET": met[:n_align],
+                        "HR": r["hr"][:n_align],
+                        "CO": co_raw[:n_align] if len(co_raw) > 0 else np.array([]),
+                        "SV": sv_raw[:n_align] if len(sv_raw) > 0 else np.array([]),
+                    }
+                }
+            })
+        except Exception as e:
+            skipped += 1
+            print(f"  跳过 {fmeta['filename']}: {e}")
+    
+    # 保存
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    with open(save_path, "wb") as f:
+        pickle.dump(dataset, f, protocol=pickle.HIGHEST_PROTOCOL)
+    
+    # 统计
+    total_beats = sum(len(rec["measures"]["rest"]["HR"]) for rec in dataset)
+    total_co_avail = sum(1 for rec in dataset if len(rec["measures"]["rest"]["CO"]) > 0)
+    total_sv_avail = sum(1 for rec in dataset if len(rec["measures"]["rest"]["SV"]) > 0)
+    
+    print(f"✅ HeartCycle 数据集保存: {save_path}")
+    print(f"   记录数: {len(dataset)} workouts (跳过 {skipped})")
+    print(f"   受试者: {len(all_subjects)} 人")
+    print(f"   总心拍: {total_beats}")
+    print(f"   CO 可用: {total_co_avail}/{len(dataset)}")
+    print(f"   SV 可用: {total_sv_avail}/{len(dataset)}")
+    print(f"   MET: 全部 1.0 (静息)")
+    print(f"   文件大小: {os.path.getsize(save_path) / 1024:.1f} KB")
+    
+    return dataset
+
+
+def load_heartcycle_dataset(pkl_path=None):
+    """加载预构建的 HeartCycle 数据集 pkl。"""
+    if pkl_path is None:
+        pkl_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "clean_data", "heartcycle_dataset.pkl")
+    with open(pkl_path, "rb") as f:
+        return pickle.load(f)
+
+
+def summarize_heartcycle():
+    """打印 HeartCycle 数据集全局统计报告。
+    
+    涵盖：受试者画像、文件分布、信号可用性、数据质量问题。
+    """
+    global _heartcycle_demos_cache
+    if _heartcycle_demos_cache is None:
+        _heartcycle_demos_cache = _parse_heartcycle_demographics()
+    
+    # 收集所有文件的元信息
+    all_files = list_heartcycle_files()
+    n_total = len(all_files)
+    
+    # 按受试者汇总
+    subj_stats = {}
+    for fmeta in all_files:
+        sid = fmeta["subject_id"]
+        if sid not in subj_stats:
+            subj_stats[sid] = {"n_files": 0, "n_beats": 0, "total_dur": 0}
+        subj_stats[sid]["n_files"] += 1
+        try:
+            r = load_heartcycle_file(fmeta["filepath"])
+            subj_stats[sid]["n_beats"] += r.get("n_beats", 0)
+            subj_stats[sid]["total_dur"] += r.get("duration_s", 0)
+        except Exception:
+            pass
+    
+    # ── 报告 ──
+    print("=" * 78)
+    print("  HeartCycle 数据集全局统计")
+    print("=" * 78)
+    
+    # 1. 总体
+    import datetime
+    demos = _heartcycle_demos_cache
+    ages = [d["Age"] for d in demos.values()]
+    bmis = [d["BMI"] for d in demos.values()]
+    sexes = [d["Sex"] for d in demos.values()]
+    
+    print(f"\n  受试者: {len(demos)} 人 (CHC01–CHC17)")
+    print(f"  文件总数: {n_total}")
+    print(f"  Session: {HEARTCYCLE_SESSIONS}")
+    print(f"  Age:  [{min(ages):.0f}, {max(ages):.0f}] yr, "
+          f"median={np.median(ages):.0f}")
+    print(f"  BMI:  [{min(bmis):.1f}, {max(bmis):.1f}], "
+          f"median={np.median(bmis):.1f}")
+    print(f"  Sex:  F={sexes.count(0)}, M={sexes.count(1)}")
+    
+    # 2. 信号可用性（抽样检查）
+    total_beats = sum(s["n_beats"] for s in subj_stats.values())
+    total_dur = sum(s["total_dur"] for s in subj_stats.values())
+    print(f"\n  总心拍数: ~{total_beats} (HR samples)")
+    print(f"  总ECG时长: ~{total_dur:.0f} s ({total_dur/60:.1f} min)")
+    
+    # 检查 3 个文件确认信号
+    sample_signals = set()
+    for fmeta in all_files[:5]:
+        try:
+            r = load_heartcycle_file(fmeta["filepath"])
+            for k in r:
+                if r[k] is not None and not isinstance(r[k], str):
+                    sample_signals.add(k)
+        except Exception:
+            pass
+    print(f"  可用信号: {sorted(sample_signals)}")
+    print(f"  ⚠️  SBP/DBP/MAP/SVR: 全部为 -1 (占位符, 不可用)")
+    print(f"  ℹ️  所有文件 Load=0 (静息态)")
+    
+    # 3. 逐受试者明细
+    print(f"\n  {'Subject':>7s}  {'Files':>6s}  {'Beats':>7s}  "
+          f"{'ECG(s)':>7s}  {'Age':>5s}  {'BMI':>6s}  {'Sex':>4s}")
+    print("  " + "-" * 56)
+    for sid in sorted(subj_stats.keys()):
+        s = subj_stats[sid]
+        d = demos[sid]
+        print(f"  {sid:>7s}  {s['n_files']:>6d}  {s['n_beats']:>7d}  "
+              f"{s['total_dur']:>6.0f}s  {d['Age']:>4.0f}  {d['BMI']:>5.1f}  "
+              f"{'F' if d['Sex']==0 else 'M':>4s}")
+    
+    # 4. 潜在问题
+    print(f"\n  ── 潜在问题 ──")
+    issues = []
+    # 检查是否有文件缺失 ECG
+    n_no_ecg = 0
+    for fmeta in all_files:
+        try:
+            r = load_heartcycle_file(fmeta["filepath"])
+            if r.get("ecg") is None or len(r["ecg"]) == 0:
+                n_no_ecg += 1
+        except Exception:
+            n_no_ecg += 1
+    if n_no_ecg > 0:
+        issues.append(f"{n_no_ecg} 个文件无 ECG 信号")
+    
+    # BP 全部无效
+    issues.append("SBP/DBP/MAP/SVR 全部 = -1 → bp 模块需从其他来源标定")
+    # Load 全部为 0
+    issues.append("所有文件 Load=0 (纯静息) → met 模块无法标定 E(D) 曲线")
+    
+    for i, iss in enumerate(issues, 1):
+        print(f"    {i}. {iss}")
+    
+    print("\n" + "=" * 78)
+
+
+def print_heartcycle_info(subject_id="CHC07"):
+    print(load_heartcycle_subject(subject_id)["summary"])
 def print_ppg_info(subject_id="S1"):
     """打印 PPG_FieldStudy 单个受试者概览。"""
     data = load_ppg_subject(subject_id)
