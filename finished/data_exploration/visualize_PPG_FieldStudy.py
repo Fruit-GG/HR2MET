@@ -17,7 +17,7 @@ from scipy.signal import butter, filtfilt, find_peaks
 
 # 确保 data_loader 可导入
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from data_exploration.data_loader import load_ppg_subject, PPG_ACTIVITY_LABELS
+from finished.data_exploration.data_loader import load_ppg_subject, PPG_ACTIVITY_LABELS
 
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "figures")
 os.makedirs(OUTPUT_DIR, exist_ok=True)

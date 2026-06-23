@@ -14,9 +14,13 @@ import torch
 import torch.nn as nn
 from dataclasses import dataclass, field
 
-# 复用 Apple 模块
-from ode.modules_cnn import CausalCNN, CNNEncoder
-from ode.modules_dense_nn import DenseNN
+# 复用 Apple 模块 (相对导入)
+import sys, os
+_ode_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ode")
+if _ode_dir not in sys.path:
+    sys.path.insert(0, _ode_dir)
+from modules_cnn import CausalCNN, CNNEncoder
+from modules_dense_nn import DenseNN
 
 
 # ============================================================

@@ -27,7 +27,7 @@ import matplotlib.pyplot as plt
 from scipy.ndimage import median_filter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from data_exploration.data_loader import load_pamap2_subject, PAMAP2_ACTIVITY_LABELS
+from finished.data_exploration.data_loader import load_pamap2_subject, PAMAP2_ACTIVITY_LABELS
 
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "figures")
 os.makedirs(OUTPUT_DIR, exist_ok=True)

@@ -24,7 +24,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from data_loader import (
+from finished.data_exploration.data_loader import (
     load_heartcycle_subject, load_heartcycle_file,
     list_heartcycle_subjects, list_heartcycle_files,
     summarize_heartcycle,

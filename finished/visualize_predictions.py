@@ -20,8 +20,8 @@ import matplotlib.pyplot as plt
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
-from data_exploration.data_loader import load_treadmill_dataset
-from hr2met_model import HR2METODEModel, HR2METModelConfig
+from finished.data_exploration.data_loader import load_treadmill_dataset
+from models.hr2met import HR2METODEModel, HR2METModelConfig
 
 # ---- 路径 ----
 PKL_PATH = BASE_DIR / "data_exploration" / "clean_data" / "treadmill_dataset.pkl"

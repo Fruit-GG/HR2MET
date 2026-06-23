@@ -22,11 +22,11 @@ import matplotlib.pyplot as plt
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
 
-from data_exploration.data_loader import (load_pamap2_subject,
+from finished.data_exploration.data_loader import (load_pamap2_subject,
                                           load_ppg_subject,
                                           PAMAP2_ACTIVITY_LABELS,
                                           PPG_ACTIVITY_LABELS)
-from hr2met_model import HR2METModel, HR2METModelConfig
+from models.hr2met import HR2METModel, HR2METModelConfig
 
 # ---- 路径 ----
 MODEL_DIR = BASE_DIR / "models"
@@ -51,7 +51,7 @@ def load_model(version="v2"):
     ns = ckpt["norm_stats"]
     cfg = ckpt["model_config"]
     if version == "v2":
-        from hr2met_model import HR2METODEModel
+        from models.hr2met import HR2METODEModel
         model = HR2METODEModel(cfg).to(DEVICE)
     else:
         model = HR2METModel(cfg).to(DEVICE)
